@@ -20,14 +20,3 @@ source .venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py
 ```
-
-## Running Unit Tests
-
-```bash
-cd DM_app
-pytest
-```
-
-## Reuse Documentation
-
-See [docs/reuse_map.md](docs/reuse_map.md) for the exact mapping between each module in `src/` and the original TP1, TP2, TP3, TP5, and TP7 notebook cells.
