@@ -33,6 +33,10 @@ class CARTResult:
     unpruned_comparison: Optional[pd.DataFrame] = None
     cv_path_df: Optional[pd.DataFrame] = None
     selected_cv_alpha: Optional[float] = None
+    y_test: Optional[np.ndarray] = None
+    y_pred: Optional[np.ndarray] = None
+    test_size: float = 0.20
+    random_state: int = 42
 
 
 def suggest_best_ccp_alpha(
@@ -200,4 +204,8 @@ def run_cart(
         unpruned_comparison=comp_df,
         cv_path_df=cv_df,
         selected_cv_alpha=selected_alpha,
+        y_test=y_test,
+        y_pred=y_pred,
+        test_size=float(test_size),
+        random_state=int(random_state),
     )

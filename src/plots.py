@@ -34,6 +34,7 @@ CLUSTER_PALETTE = [
     "#bcbd22",
     "#17becf",
 ]
+NOISE_COLOR = "#94a3b8"
 
 
 def boxplots_figure(df: pd.DataFrame, numeric_cols: list[str], standardize: bool = False) -> go.Figure:
@@ -215,10 +216,10 @@ def pca_scatter_figure(
         mask = labels_arr == lbl
         if lbl == -1:
             name = f"Noise (-1) [{int(mask.sum())}]"
-            color = "#111111"
+            color = NOISE_COLOR
             symbol = "x"
-            size = 6 if not use_3d else 4
-            opacity = 0.55
+            size = 7 if not use_3d else 4
+            opacity = 0.85
         else:
             name = f"Cluster {lbl} [{int(mask.sum())}]"
             color = CLUSTER_PALETTE[int(lbl) % len(CLUSTER_PALETTE)]
@@ -370,7 +371,7 @@ def cluster_sizes_figure(labels: np.ndarray, title: str = "Cluster Sizes") -> go
     order = np.argsort(vals)
     vals, counts = vals[order], counts[order]
     names = ["Noise (-1)" if int(v) == -1 else f"Cluster {int(v)}" for v in vals]
-    colors = ["#111111" if int(v) == -1 else CLUSTER_PALETTE[int(v) % len(CLUSTER_PALETTE)] for v in vals]
+    colors = [NOISE_COLOR if int(v) == -1 else CLUSTER_PALETTE[int(v) % len(CLUSTER_PALETTE)] for v in vals]
 
     fig = go.Figure(
         data=[
@@ -552,7 +553,12 @@ def knn_all_metrics_figure(results_df: pd.DataFrame) -> go.Figure:
     return fig
 
 
-def confusion_matrix_figure(cm: np.ndarray, classes: list[Any], title: str = "Confusion Matrix") -> go.Figure:
+def confusion_matrix_figure(
+    cm: np.ndarray,
+    classes: list[Any],
+    title: str = "Confusion Matrix",
+    color_scale: str = "Blues",
+) -> go.Figure:
     """Plotly annotated confusion matrix heatmap."""
     labels_str = [str(c) for c in classes]
     fig = px.imshow(
@@ -560,7 +566,7 @@ def confusion_matrix_figure(cm: np.ndarray, classes: list[Any], title: str = "Co
         x=labels_str,
         y=labels_str,
         text_auto="d",
-        color_continuous_scale="Blues",
+        color_continuous_scale=color_scale,
         labels=dict(x="Predicted Class", y="True Class", color="Count"),
         title=title,
     )
@@ -644,5 +650,41 @@ def cart_feature_importance_figure(imp_df: pd.DataFrame) -> go.Figure:
         xaxis=dict(range=[0, max(0.1, float(df_top["Importance"].max()) * 1.18)]),
         height=max(280, min(550, 26 * len(df_top) + 100)),
         margin=dict(l=40, r=40, t=50, b=40),
+    )
+    return fig
+
+
+def classification_comparison_figure(
+    comp_df: pd.DataFrame,
+    title: str = "Performance Comparison: KNN vs CART",
+) -> go.Figure:
+    """Grouped bar chart comparing Accuracy, Precision, Recall, and F-measure across classifiers."""
+    metric_cols = [c for c in ["Accuracy", "Precision", "Recall", "F-measure"] if c in comp_df.columns]
+    if not metric_cols or comp_df.empty:
+        return go.Figure()
+
+    palette = ["#38bdf8", "#2a9d8f", "#a78bfa", "#f4a261"]
+    fig = go.Figure()
+    for idx, model_name in enumerate(comp_df.index.tolist()):
+        vals = [float(comp_df.loc[model_name, m]) for m in metric_cols]
+        fig.add_trace(
+            go.Bar(
+                name=str(model_name),
+                x=metric_cols,
+                y=vals,
+                marker_color=palette[idx % len(palette)],
+                text=[f"{v:.3f}" for v in vals],
+                textposition="outside",
+            )
+        )
+
+    fig.update_layout(
+        title=title,
+        barmode="group",
+        yaxis=dict(title="Score", range=[0, 1.08]),
+        xaxis_title="Metric",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        height=420,
+        margin=dict(l=40, r=20, t=75, b=50),
     )
     return fig

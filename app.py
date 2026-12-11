@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
+from sklearn.metrics import classification_report
 
 from src.algorithms.cart import CARTResult, run_cart
 from src.algorithms.dbscan import compute_k_distance, run_dbscan, search_dbscan_params
@@ -34,6 +35,7 @@ from src.plots import (
     cart_cv_alpha_figure,
     cart_feature_importance_figure,
     cart_tree_figure,
+    classification_comparison_figure,
     cluster_sizes_comparison_figure,
     cluster_sizes_figure,
     confusion_matrix_figure,
@@ -677,17 +679,15 @@ except ValueError as err:
     prep_error = str(err)
 
 # ---------------------------------------------------------------------------
-# Main 6-Tab Interface
+# Main 4-Tab Interface
 # ---------------------------------------------------------------------------
 
-tab_data, tab_k, tab_cluster, tab_compare, tab_supervised, tab_export = st.tabs(
+tab_data, tab_clustering, tab_classification, tab_export = st.tabs(
     [
         "1. Data",
-        "2. Choose K",
-        "3. Clustering",
-        "4. Comparison",
-        "5. Classification",
-        "6. Export",
+        "2. Clustering",
+        "3. Classification",
+        "4. Export",
     ]
 )
 
@@ -752,7 +752,7 @@ with tab_data:
 
 # Stop downstream tabs cleanly if preprocessing failed
 if prep_data is None:
-    for tab in (tab_k, tab_cluster, tab_compare, tab_supervised, tab_export):
+    for tab in (tab_clustering, tab_classification, tab_export):
         with tab:
             st.error(f"Cannot proceed until preprocessing succeeds: {prep_error}")
     st.stop()
@@ -782,506 +782,513 @@ if "db_tk" not in st.session_state:
     st.session_state["db_tk"] = max(1, min(20, k_curr))
 
 # ===========================================================================
-# TAB 2: CHOOSE K
+# TAB 2: CLUSTERING (CHOOSE K | ALGORITHMS | COMPARISON)
 # ===========================================================================
-with tab_k:
-    st.subheader("Determining Optimal K (Elbow + Silhouette)")
-    kc1, kc2, kc3 = st.columns(3)
-    max_k_allowed = max(2, min(25, n_samples - 1))
-    k_min = int(kc1.number_input("Min K", min_value=1, max_value=min(5, max_k_allowed), value=1, step=1))
-    k_max = int(
-        kc2.number_input(
-            "Max K",
-            min_value=max(2, k_min),
-            max_value=max_k_allowed,
-            value=max(k_min, min(10, max_k_allowed)),
-            step=1,
-        )
+with tab_clustering:
+    sub_k, sub_cluster_algos, sub_cluster_compare = st.tabs(
+        ["Choose K", "Algorithms", "Comparison"]
     )
-    k_n_init = int(kc3.number_input("K-Means n_init", min_value=1, max_value=50, value=10, step=1))
 
-    try:
-        k_res = cached_k_selection(
-            X_scaled=X_scaled,
-            k_min=k_min,
-            k_max=k_max,
-            random_state=int(random_state),
-            n_init=k_n_init,
-        )
-        for note in k_res.notes:
-            st.caption(f"Note: {note}")
-
-        recommended_k, recommended_source = _choose_best_k(k_res)
-        if recommended_k is not None and st.session_state.get("auto_k_dataset_key") != dataset_key:
-            st.session_state["auto_k_dataset_key"] = dataset_key
-            st.session_state["pending_global_k"] = recommended_k
-            st.rerun()
-
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Automatic Elbow K", str(k_res.elbow_k) if k_res.elbow_k else "N/A")
-        m2.metric(
-            "Best Silhouette K",
-            str(k_res.silhouette_k) if k_res.silhouette_k else "N/A",
-            delta=f"score = {k_res.best_silhouette_score:.4f}" if k_res.best_silhouette_score is not None else None,
-        )
-        m3.metric("Current Global K", str(st.session_state["global_k"]))
-
-        b1, b2, _ = st.columns([2, 2, 1])
-        if k_res.elbow_k:
-            b1.button(
-                f"Use Elbow K = {k_res.elbow_k} for all algorithms",
-                type="primary" if recommended_source == "elbow" else "secondary",
-                on_click=_apply_global_k,
-                args=(int(k_res.elbow_k), max_global_k),
+    # ===========================================================================
+    # --- CHOOSE K SUB-TAB ---
+    with sub_k:
+        st.subheader("Determining Optimal K (Elbow + Silhouette)")
+        kc1, kc2, kc3 = st.columns(3)
+        max_k_allowed = max(2, min(25, n_samples - 1))
+        k_min = int(kc1.number_input("Min K", min_value=1, max_value=min(5, max_k_allowed), value=1, step=1))
+        k_max = int(
+            kc2.number_input(
+                "Max K",
+                min_value=max(2, k_min),
+                max_value=max_k_allowed,
+                value=max(k_min, min(10, max_k_allowed)),
+                step=1,
             )
-        if k_res.silhouette_k:
-            b2.button(
-                f"Use Silhouette K = {k_res.silhouette_k} for all algorithms",
-                type="primary" if recommended_source == "silhouette" else "secondary",
-                on_click=_apply_global_k,
-                args=(int(k_res.silhouette_k), max_global_k),
-            )
-
-        fig_elbow = elbow_silhouette_figure(k_res)
-        st.plotly_chart(fig_elbow, width="stretch")
-        st.session_state["export_figures_plotly"]["Elbow_Silhouette"] = fig_elbow
-
-        with st.expander("Elbow & Silhouette Table"):
-            st.dataframe(k_res.results_df.round(4), width="stretch", hide_index=True)
-
-    except ValueError as err:
-        st.error(f"K selection failed: {err}")
-
-    st.divider()
-    st.markdown("#### Preprocessing Sensitivity Helper (Numeric-only vs. Numeric + One-hot)")
-    st.caption(
-        "Check how categorical encoding changes the suggested K by comparing Elbow & Silhouette curves side by side."
-    )
-    if st.button("Run Preprocessing Sensitivity Comparison"):
-        sens = cached_sensitivity(
-            df=df_raw,
-            feature_cols=tuple(selected_features),
-            column_types_items=tuple(sorted(col_types.items())),
-            label_col=label_col,
-            base_config=prep_config,
-            k_min=k_min,
-            k_max=k_max,
-            random_state=int(random_state),
         )
-        sc1, sc2 = st.columns(2)
-        for col_ui, (mode_name, out) in zip((sc1, sc2), sens.items()):
-            with col_ui:
-                st.markdown(f"**{mode_name}**")
-                if isinstance(out, str):
-                    st.warning(out)
-                else:
-                    st.caption(f"Elbow K = `{out.elbow_k}` | Best Silhouette K = `{out.silhouette_k}`")
-                    st.plotly_chart(
-                        elbow_silhouette_figure(out, title=f"{mode_name}: Elbow & Silhouette"),
-                        width="stretch",
-                        key=f"sens_{mode_name}",
-                    )
+        k_n_init = int(kc3.number_input("K-Means n_init", min_value=1, max_value=50, value=10, step=1))
 
-# ===========================================================================
-# TAB 3: CLUSTERING (5 UNSUPERVISED ALGORITHMS)
-# ===========================================================================
-with tab_cluster:
-    st.subheader(f"Unsupervised Clustering (Target K = {k_curr})")
-    st.info(
-        "Labels are **never** used to fit any clustering algorithm. "
-        "Following TP3, DBSCAN noise points (`-1`) are excluded from Inertia and Silhouette, "
-        "but counted as their own group in ARI and V-measure."
-    )
+        try:
+            k_res = cached_k_selection(
+                X_scaled=X_scaled,
+                k_min=k_min,
+                k_max=k_max,
+                random_state=int(random_state),
+                n_init=k_n_init,
+            )
+            for note in k_res.notes:
+                st.caption(f"Note: {note}")
 
-    top_c1, top_c2, top_c3 = st.columns([2, 1, 2])
-    pca_dim_label = top_c1.radio("Scatter projection", options=["2D PCA", "3D PCA"], horizontal=True)
-    pca_dim = 3 if pca_dim_label == "3D PCA" else 2
+            recommended_k, recommended_source = _choose_best_k(k_res)
+            if recommended_k is not None and st.session_state.get("auto_k_dataset_key") != dataset_key:
+                st.session_state["auto_k_dataset_key"] = dataset_key
+                st.session_state["pending_global_k"] = recommended_k
+                st.rerun()
 
-    # Run All button
-    if top_c2.button("Run All Selected", type="primary", width="stretch"):
-        if not selected_algos:
-            st.warning("Select at least one algorithm in the sidebar.")
-        else:
-            with st.spinner("Running selected clustering algorithms..."):
-                for algo in selected_algos:
-                    try:
-                        if algo == "K-Means":
-                            res = run_kmeans(X_scaled, k=k_curr, n_init=10, random_state=int(random_state))
-                        elif algo == "K-Medoids":
-                            res = run_kmedoids(
-                                X_scaled, k=k_curr, method="pam", init="k-medoids++", random_state=int(random_state)
-                            )
-                        elif algo == "AGNES":
-                            res = run_agnes(X_scaled, k=k_curr, linkage_method="ward")
-                        elif algo == "DIANA":
-                            res = run_diana(X_scaled, k=k_curr, random_state=int(random_state))
-                        elif algo == "DBSCAN":
-                            db_search = cached_dbscan_search(
-                                X_scaled,
-                                target_k=k_curr,
-                                max_noise_pct=10.0,
-                                min_pts_max=20,
-                                random_state=int(random_state),
-                            )
-                            st.session_state["dbscan_search"] = db_search
-                            if db_search.best_eps is not None and db_search.best_min_pts is not None:
-                                st.session_state["db_manual_eps_slider"] = float(db_search.best_eps)
-                                st.session_state["db_manual_mp_slider"] = int(db_search.best_min_pts)
-                                res = run_dbscan(X_scaled, eps=db_search.best_eps, min_samples=db_search.best_min_pts)
-                            else:
-                                dist_k, mp_ref = compute_k_distance(X_scaled)
-                                fallback_eps = float(np.quantile(dist_k[dist_k > 0], 0.90)) if np.any(dist_k > 0) else 0.5
-                                st.session_state["db_manual_eps_slider"] = float(fallback_eps)
-                                st.session_state["db_manual_mp_slider"] = int(mp_ref)
-                                res = run_dbscan(X_scaled, eps=fallback_eps, min_samples=mp_ref)
-                        else:
-                            continue
-                        st.session_state["clustering_results"][algo] = res
-                        st.session_state["clustering_evaluations"][algo] = evaluation(
-                            X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Automatic Elbow K", str(k_res.elbow_k) if k_res.elbow_k else "N/A")
+            m2.metric(
+                "Best Silhouette K",
+                str(k_res.silhouette_k) if k_res.silhouette_k else "N/A",
+                delta=f"score = {k_res.best_silhouette_score:.4f}" if k_res.best_silhouette_score is not None else None,
+            )
+            m3.metric("Current Global K", str(st.session_state["global_k"]))
+
+            b1, b2, _ = st.columns([2, 2, 1])
+            if k_res.elbow_k:
+                b1.button(
+                    f"Use Elbow K = {k_res.elbow_k} for all algorithms",
+                    type="primary" if recommended_source == "elbow" else "secondary",
+                    on_click=_apply_global_k,
+                    args=(int(k_res.elbow_k), max_global_k),
+                )
+            if k_res.silhouette_k:
+                b2.button(
+                    f"Use Silhouette K = {k_res.silhouette_k} for all algorithms",
+                    type="primary" if recommended_source == "silhouette" else "secondary",
+                    on_click=_apply_global_k,
+                    args=(int(k_res.silhouette_k), max_global_k),
+                )
+
+            fig_elbow = elbow_silhouette_figure(k_res)
+            st.plotly_chart(fig_elbow, width="stretch")
+            st.session_state["export_figures_plotly"]["Elbow_Silhouette"] = fig_elbow
+
+            with st.expander("Elbow & Silhouette Table"):
+                st.dataframe(k_res.results_df.round(4), width="stretch", hide_index=True)
+
+        except ValueError as err:
+            st.error(f"K selection failed: {err}")
+
+        st.divider()
+        st.markdown("#### Preprocessing Sensitivity Helper (Numeric-only vs. Numeric + One-hot)")
+        st.caption(
+            "Check how categorical encoding changes the suggested K by comparing Elbow & Silhouette curves side by side."
+        )
+        if st.button("Run Preprocessing Sensitivity Comparison"):
+            sens = cached_sensitivity(
+                df=df_raw,
+                feature_cols=tuple(selected_features),
+                column_types_items=tuple(sorted(col_types.items())),
+                label_col=label_col,
+                base_config=prep_config,
+                k_min=k_min,
+                k_max=k_max,
+                random_state=int(random_state),
+            )
+            sc1, sc2 = st.columns(2)
+            for col_ui, (mode_name, out) in zip((sc1, sc2), sens.items()):
+                with col_ui:
+                    st.markdown(f"**{mode_name}**")
+                    if isinstance(out, str):
+                        st.warning(out)
+                    else:
+                        st.caption(f"Elbow K = `{out.elbow_k}` | Best Silhouette K = `{out.silhouette_k}`")
+                        st.plotly_chart(
+                            elbow_silhouette_figure(out, title=f"{mode_name}: Elbow & Silhouette"),
+                            width="stretch",
+                            key=f"sens_{mode_name}",
                         )
-                    except Exception as exc:
-                        st.error(f"{algo} failed: {exc}")
 
-    if not selected_algos:
-        st.warning("No clustering algorithms selected in the sidebar.")
+    # TAB 3: CLUSTERING (5 UNSUPERVISED ALGORITHMS)
+    # ===========================================================================
+    # --- ALGORITHMS SUB-TAB ---
+    with sub_cluster_algos:
+        st.subheader(f"Unsupervised Clustering (Target K = {k_curr})")
+        st.info(
+            "Labels are **never** used to fit any clustering algorithm. "
+            "Following TP3, DBSCAN noise points (`-1`) are excluded from Inertia and Silhouette, "
+            "but counted as their own group in ARI and V-measure."
+        )
 
-    # --- 1. K-Means ---
-    if "K-Means" in selected_algos:
-        with st.expander("1. K-Means", expanded=True):
-            km1, km2, km3 = st.columns(3)
-            km_k = int(km1.number_input("K (K-Means)", min_value=1, max_value=n_samples, key="km_k"))
-            km_n_init = int(km2.number_input("n_init", min_value=1, max_value=50, value=10, key="km_n_init"))
-            km_seed = int(km3.number_input("random_state", min_value=0, max_value=99999, value=int(random_state), key="km_seed"))
-            if st.button("Run K-Means"):
-                try:
-                    res = run_kmeans(X_scaled, k=km_k, n_init=km_n_init, random_state=km_seed)
-                    st.session_state["clustering_results"]["K-Means"] = res
-                    st.session_state["clustering_evaluations"]["K-Means"] = evaluation(
-                        X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
-                    )
-                except ValueError as err:
-                    st.error(str(err))
+        top_c1, top_c2, top_c3 = st.columns([2, 1, 2])
+        pca_dim_label = top_c1.radio("Scatter projection", options=["2D PCA", "3D PCA"], horizontal=True)
+        pca_dim = 3 if pca_dim_label == "3D PCA" else 2
 
-            if "K-Means" in st.session_state["clustering_results"]:
-                _render_single_clustering_block(
-                    "K-Means",
-                    st.session_state["clustering_results"]["K-Means"],
-                    st.session_state["clustering_evaluations"]["K-Means"],
-                    X_scaled,
-                    pca_dim,
-                    int(random_state),
-                )
-
-    # --- 2. K-Medoids ---
-    if "K-Medoids" in selected_algos:
-        with st.expander("2. K-Medoids", expanded=True):
-            md1, md2, md3 = st.columns(3)
-            md_k = int(md1.number_input("K (K-Medoids)", min_value=1, max_value=n_samples, key="md_k"))
-            md_init = md2.selectbox("init", options=["k-medoids++", "random"], index=0, key="md_init")
-            md_seed = int(md3.number_input("random_state (K-Medoids)", min_value=0, max_value=99999, value=int(random_state), key="md_seed"))
-            if st.button("Run K-Medoids"):
-                try:
-                    with st.spinner("Running K-Medoids (PAM)..."):
-                        res = run_kmedoids(X_scaled, k=md_k, method="pam", init=md_init, random_state=md_seed)
-                    st.session_state["clustering_results"]["K-Medoids"] = res
-                    st.session_state["clustering_evaluations"]["K-Medoids"] = evaluation(
-                        X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
-                    )
-                except ValueError as err:
-                    st.error(str(err))
-
-            if "K-Medoids" in st.session_state["clustering_results"]:
-                res_md = st.session_state["clustering_results"]["K-Medoids"]
-                st.caption(f"Backend: `{res_md.params.get('backend', 'pam')}`")
-                _render_single_clustering_block(
-                    "K-Medoids",
-                    res_md,
-                    st.session_state["clustering_evaluations"]["K-Medoids"],
-                    X_scaled,
-                    pca_dim,
-                    int(random_state),
-                    raw_df_subset=X_df,
-                )
-
-    # --- 3. AGNES ---
-    if "AGNES" in selected_algos:
-        with st.expander("3. AGNES (Agglomerative Hierarchical)", expanded=True):
-            ag1, ag2, ag3 = st.columns(3)
-            ag_k = int(ag1.number_input("K (AGNES)", min_value=1, max_value=n_samples, key="ag_k"))
-            ag_linkage = ag2.selectbox("Linkage", options=["ward", "complete", "average", "single"], index=0, key="ag_link")
-            show_cut = ag3.checkbox("Show cut line for K on dendrogram", value=True, key="ag_cut")
-            if st.button("Run AGNES"):
-                try:
-                    res = run_agnes(X_scaled, k=ag_k, linkage_method=ag_linkage)
-                    st.session_state["clustering_results"]["AGNES"] = res
-                    st.session_state["clustering_evaluations"]["AGNES"] = evaluation(
-                        X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
-                    )
-                except ValueError as err:
-                    st.error(str(err))
-
-            if "AGNES" in st.session_state["clustering_results"]:
-                res_ag = st.session_state["clustering_results"]["AGNES"]
-                _render_single_clustering_block(
-                    "AGNES",
-                    res_ag,
-                    st.session_state["clustering_evaluations"]["AGNES"],
-                    X_scaled,
-                    pca_dim,
-                    int(random_state),
-                )
-                used_linkage = res_ag.params.get("linkage", ag_linkage)
-                used_ag_k = int(res_ag.params.get("k", ag_k))
-                try:
-                    Z, sampled, orig_n, used_n = compute_dendrogram_linkage(
-                        X_scaled, linkage_method=used_linkage, max_samples=150, random_state=int(random_state)
-                    )
-                    fig_dend = dendrogram_figure(
-                        Z,
-                        k=used_ag_k,
-                        linkage_method=used_linkage,
-                        sampled=sampled,
-                        original_n=orig_n,
-                        used_n=used_n,
-                        show_cut_line=show_cut,
-                    )
-                    st.pyplot(fig_dend)
-                    st.session_state["export_figures_mpl"]["AGNES_Dendrogram"] = _fig_to_png_bytes_mpl(fig_dend)
-                    plt.close(fig_dend)
-                    if sampled:
-                        st.caption(f"Dendrogram sampled to {used_n} of {orig_n} rows for readability.")
-                except ValueError as err:
-                    st.warning(f"Dendrogram unavailable: {err}")
-
-    # --- 4. DIANA ---
-    if "DIANA" in selected_algos:
-        with st.expander("4. DIANA", expanded=True):
-            dn1, dn2 = st.columns(2)
-            dn_k = int(dn1.number_input("K (DIANA)", min_value=1, max_value=n_samples, key="dn_k"))
-            dn_seed = int(dn2.number_input("random_state (DIANA)", min_value=0, max_value=99999, value=int(random_state), key="dn_seed"))
-            if st.button("Run DIANA"):
-                try:
-                    res = run_diana(X_scaled, k=dn_k, random_state=dn_seed)
-                    st.session_state["clustering_results"]["DIANA"] = res
-                    st.session_state["clustering_evaluations"]["DIANA"] = evaluation(
-                        X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
-                    )
-                except ValueError as err:
-                    st.error(str(err))
-
-            if "DIANA" in st.session_state["clustering_results"]:
-                _render_single_clustering_block(
-                    "DIANA",
-                    st.session_state["clustering_results"]["DIANA"],
-                    st.session_state["clustering_evaluations"]["DIANA"],
-                    X_scaled,
-                    pca_dim,
-                    int(random_state),
-                )
-
-    # --- 5. DBSCAN ---
-    if "DBSCAN" in selected_algos:
-        with st.expander("5. DBSCAN", expanded=True):
-            if n_samples < 2:
-                st.warning("At least 2 samples are required for DBSCAN.")
+        # Run All button
+        if top_c2.button("Run All Selected", type="primary", width="stretch"):
+            if not selected_algos:
+                st.warning("Select at least one algorithm in the sidebar.")
             else:
-                dist_k, min_pts_ref = compute_k_distance(X_scaled)
-                pos_dists = dist_k[dist_k > 0]
-                default_eps = float(np.round(np.quantile(pos_dists, 0.90), 3)) if len(pos_dists) > 0 else 0.5
-                max_dist = float(np.max(dist_k)) if len(dist_k) > 0 else 5.0
-
-                st.markdown("##### Automatic Adaptive Search for K Clusters")
-                ds1, ds2, ds3 = st.columns(3)
-                db_target_k = int(ds1.number_input("Target K for search", min_value=1, max_value=20, key="db_tk"))
-                db_max_noise = float(ds2.slider("Max noise (%)", min_value=1.0, max_value=50.0, value=10.0, step=1.0, key="db_noise"))
-                db_mp_upper = max(50, min_pts_ref + 10)
-                db_max_mp = int(
-                    ds3.number_input(
-                        "Max MinPts in grid",
-                        min_value=5,
-                        max_value=db_mp_upper,
-                        value=min(db_mp_upper, max(20, min_pts_ref + 5)),
-                        key="db_mpmax",
-                    )
-                )
-
-                if st.button("Search Best (EPS, MinPts) for Target K"):
-                    try:
-                        with st.spinner("Searching adaptive (EPS, MinPts) grid..."):
-                            search_res = cached_dbscan_search(
-                                X_scaled,
-                                target_k=db_target_k,
-                                max_noise_pct=db_max_noise,
-                                min_pts_max=db_max_mp,
-                                random_state=int(random_state),
-                            )
-                        st.session_state["dbscan_search"] = search_res
-                        if search_res.best_eps is not None and search_res.best_min_pts is not None:
-                            st.session_state["db_manual_eps_slider"] = float(search_res.best_eps)
-                            st.session_state["db_manual_mp_slider"] = int(search_res.best_min_pts)
-                            res = run_dbscan(X_scaled, eps=search_res.best_eps, min_samples=search_res.best_min_pts)
-                            st.session_state["clustering_results"]["DBSCAN"] = res
-                            st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
+                with st.spinner("Running selected clustering algorithms..."):
+                    for algo in selected_algos:
+                        try:
+                            if algo == "K-Means":
+                                res = run_kmeans(X_scaled, k=k_curr, n_init=10, random_state=int(random_state))
+                            elif algo == "K-Medoids":
+                                res = run_kmedoids(
+                                    X_scaled, k=k_curr, method="pam", init="k-medoids++", random_state=int(random_state)
+                                )
+                            elif algo == "AGNES":
+                                res = run_agnes(X_scaled, k=k_curr, linkage_method="ward")
+                            elif algo == "DIANA":
+                                res = run_diana(X_scaled, k=k_curr, random_state=int(random_state))
+                            elif algo == "DBSCAN":
+                                db_search = cached_dbscan_search(
+                                    X_scaled,
+                                    target_k=k_curr,
+                                    max_noise_pct=10.0,
+                                    min_pts_max=20,
+                                    random_state=int(random_state),
+                                )
+                                st.session_state["dbscan_search"] = db_search
+                                if db_search.best_eps is not None and db_search.best_min_pts is not None:
+                                    st.session_state["db_manual_eps_slider"] = float(db_search.best_eps)
+                                    st.session_state["db_manual_mp_slider"] = int(db_search.best_min_pts)
+                                    res = run_dbscan(X_scaled, eps=db_search.best_eps, min_samples=db_search.best_min_pts)
+                                else:
+                                    dist_k, mp_ref = compute_k_distance(X_scaled)
+                                    fallback_eps = float(np.quantile(dist_k[dist_k > 0], 0.90)) if np.any(dist_k > 0) else 0.5
+                                    st.session_state["db_manual_eps_slider"] = float(fallback_eps)
+                                    st.session_state["db_manual_mp_slider"] = int(mp_ref)
+                                    res = run_dbscan(X_scaled, eps=fallback_eps, min_samples=mp_ref)
+                            else:
+                                continue
+                            st.session_state["clustering_results"][algo] = res
+                            st.session_state["clustering_evaluations"][algo] = evaluation(
                                 X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
                             )
-                    except ValueError as err:
-                        st.error(str(err))
+                        except Exception as exc:
+                            st.error(f"{algo} failed: {exc}")
 
-                search_state = st.session_state.get("dbscan_search")
-                if search_state is not None:
-                    st.info(search_state.message)
-                    if not search_state.candidates_df.empty:
-                        with st.expander("Candidate (EPS, MinPts) Pairs", expanded=False):
-                            st.dataframe(search_state.candidates_df.head(25).round(4), width="stretch", hide_index=True)
+        if not selected_algos:
+            st.warning("No clustering algorithms selected in the sidebar.")
 
-                st.markdown("##### Manual Controls & k-Distance Graph")
-                dm1, dm2 = st.columns(2)
-                eps_min = 0.001
-                eps_max = max(0.5, round(max_dist * 1.2, 2))
-                mp_max = max(2, min(60, n_samples - 1))
-                st.session_state["db_manual_eps_slider"] = min(
-                    max(eps_min, float(st.session_state.get("db_manual_eps_slider", default_eps))), eps_max
-                )
-                st.session_state["db_manual_mp_slider"] = min(
-                    max(2, int(st.session_state.get("db_manual_mp_slider", min_pts_ref))), mp_max
-                )
-                eps_val = float(
-                    dm1.slider(
-                        "EPS (neighborhood radius)",
-                        min_value=eps_min,
-                        max_value=eps_max,
-                        step=max(0.001, round(max_dist / 100.0, 4)),
-                        format="%.4f",
-                        key="db_manual_eps_slider",
-                    )
-                )
-                if mp_max > 2:
-                    mp_val = int(
-                        dm2.slider(
-                            "MinPts (min_samples)",
-                            min_value=2,
-                            max_value=mp_max,
-                            step=1,
-                            key="db_manual_mp_slider",
-                        )
-                    )
-                else:
-                    mp_val = int(
-                        dm2.number_input(
-                            "MinPts (min_samples)",
-                            min_value=2,
-                            max_value=2,
-                            step=1,
-                            disabled=True,
-                            key="db_manual_mp_slider",
-                        )
-                    )
-
-                if st.button("Run DBSCAN with Manual Parameters"):
+        # --- 1. K-Means ---
+        if "K-Means" in selected_algos:
+            with st.expander("1. K-Means", expanded=True):
+                km1, km2, km3 = st.columns(3)
+                km_k = int(km1.number_input("K (K-Means)", min_value=1, max_value=n_samples, key="km_k"))
+                km_n_init = int(km2.number_input("n_init", min_value=1, max_value=50, value=10, key="km_n_init"))
+                km_seed = int(km3.number_input("random_state", min_value=0, max_value=99999, value=int(random_state), key="km_seed"))
+                if st.button("Run K-Means"):
                     try:
-                        res = run_dbscan(X_scaled, eps=eps_val, min_samples=mp_val)
-                        st.session_state["clustering_results"]["DBSCAN"] = res
-                        st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
+                        res = run_kmeans(X_scaled, k=km_k, n_init=km_n_init, random_state=km_seed)
+                        st.session_state["clustering_results"]["K-Means"] = res
+                        st.session_state["clustering_evaluations"]["K-Means"] = evaluation(
                             X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
                         )
                     except ValueError as err:
                         st.error(str(err))
 
-                if "DBSCAN" in st.session_state["clustering_results"]:
-                    res_db = st.session_state["clustering_results"]["DBSCAN"]
-                    ev_db = st.session_state["clustering_evaluations"]["DBSCAN"]
-                    if ev_db["Clusters"] == 0:
-                        st.warning("DBSCAN classified every point as noise (-1). Increase EPS or lower MinPts.")
+                if "K-Means" in st.session_state["clustering_results"]:
                     _render_single_clustering_block(
-                        "DBSCAN",
-                        res_db,
-                        ev_db,
+                        "K-Means",
+                        st.session_state["clustering_results"]["K-Means"],
+                        st.session_state["clustering_evaluations"]["K-Means"],
                         X_scaled,
                         pca_dim,
                         int(random_state),
                     )
-                    fig_kdist = k_distance_figure(
-                        dist_k,
-                        min_pts_ref=min_pts_ref,
-                        chosen_eps=float(res_db.params.get("eps", eps_val)),
-                    )
-                    st.plotly_chart(fig_kdist, width="stretch")
-                    st.session_state["export_figures_plotly"]["DBSCAN_k_distance"] = fig_kdist
 
-# ===========================================================================
-# TAB 4: COMPARISON
-# ===========================================================================
-with tab_compare:
-    st.subheader("Clustering Methods Comparison")
-    results_map: dict[str, ClusteringResult] = {
-        k_alg: v for k_alg, v in st.session_state["clustering_results"].items() if k_alg in selected_algos
-    }
-    eval_map: dict[str, dict[str, Any]] = {
-        k_alg: v for k_alg, v in st.session_state["clustering_evaluations"].items() if k_alg in selected_algos
-    }
-
-    if not results_map:
-        st.info("No clustering results yet. Run one or more algorithms in the **Clustering** tab (or click **Run All Selected**).")
-    else:
-        comp_dim_choice = st.radio("Comparison scatter projection", options=["2D PCA", "3D PCA"], horizontal=True, key="comp_dim")
-        comp_dim = 3 if comp_dim_choice == "3D PCA" else 2
-
-        st.markdown("#### Side-by-Side Cluster Projections")
-        algo_items = list(results_map.items())
-        for i in range(0, len(algo_items), 2):
-            cols = st.columns(2)
-            for j, col_ui in enumerate(cols):
-                if i + j < len(algo_items):
-                    algo_name, res = algo_items[i + j]
-                    with col_ui:
-                        fig_c, _ = pca_scatter_figure(
-                            X_scaled,
-                            res.labels,
-                            algorithm_name=algo_name,
-                            centers=res.centers,
-                            medoid_indices=res.medoid_indices,
-                            dim=comp_dim,
-                            random_state=int(random_state),
+        # --- 2. K-Medoids ---
+        if "K-Medoids" in selected_algos:
+            with st.expander("2. K-Medoids", expanded=True):
+                md1, md2, md3 = st.columns(3)
+                md_k = int(md1.number_input("K (K-Medoids)", min_value=1, max_value=n_samples, key="md_k"))
+                md_init = md2.selectbox("init", options=["k-medoids++", "random"], index=0, key="md_init")
+                md_seed = int(md3.number_input("random_state (K-Medoids)", min_value=0, max_value=99999, value=int(random_state), key="md_seed"))
+                if st.button("Run K-Medoids"):
+                    try:
+                        with st.spinner("Running K-Medoids (PAM)..."):
+                            res = run_kmedoids(X_scaled, k=md_k, method="pam", init=md_init, random_state=md_seed)
+                        st.session_state["clustering_results"]["K-Medoids"] = res
+                        st.session_state["clustering_evaluations"]["K-Medoids"] = evaluation(
+                            X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
                         )
-                        st.plotly_chart(fig_c, width="stretch", key=f"comp_pca_{algo_name}_{comp_dim}")
+                    except ValueError as err:
+                        st.error(str(err))
 
-        st.markdown("#### Quantitative Metrics Table")
-        metrics_df = build_clustering_metrics_table(eval_map)
-        st.dataframe(metrics_df.round(4), width="stretch")
+                if "K-Medoids" in st.session_state["clustering_results"]:
+                    res_md = st.session_state["clustering_results"]["K-Medoids"]
+                    st.caption(f"Backend: `{res_md.params.get('backend', 'pam')}`")
+                    _render_single_clustering_block(
+                        "K-Medoids",
+                        res_md,
+                        st.session_state["clustering_evaluations"]["K-Medoids"],
+                        X_scaled,
+                        pca_dim,
+                        int(random_state),
+                        raw_df_subset=X_df,
+                    )
 
-        st.markdown("#### Parameters Used per Algorithm")
-        params_rows = [{"Algorithm": name, **{k: str(v) for k, v in res.params.items()}} for name, res in results_map.items()]
-        params_df = pd.DataFrame(params_rows).set_index("Algorithm")
-        st.dataframe(params_df, width="stretch")
+        # --- 3. AGNES ---
+        if "AGNES" in selected_algos:
+            with st.expander("3. AGNES (Agglomerative Hierarchical)", expanded=True):
+                ag1, ag2, ag3 = st.columns(3)
+                ag_k = int(ag1.number_input("K (AGNES)", min_value=1, max_value=n_samples, key="ag_k"))
+                ag_linkage = ag2.selectbox("Linkage", options=["ward", "complete", "average", "single"], index=0, key="ag_link")
+                show_cut = ag3.checkbox("Show cut line for K on dendrogram", value=True, key="ag_cut")
+                if st.button("Run AGNES"):
+                    try:
+                        res = run_agnes(X_scaled, k=ag_k, linkage_method=ag_linkage)
+                        st.session_state["clustering_results"]["AGNES"] = res
+                        st.session_state["clustering_evaluations"]["AGNES"] = evaluation(
+                            X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
+                        )
+                    except ValueError as err:
+                        st.error(str(err))
 
-        # Inertia Histogram (with K=1 baseline from TP2)
-        baseline_inertia = float(((X_scaled - X_scaled.mean(axis=0)) ** 2).sum())
-        show_baseline = st.checkbox("Show K=1 baseline inertia line (TP2)", value=True)
-        fig_inertia = inertia_histogram_figure(
-            metrics_df,
-            baseline_k1_inertia=baseline_inertia if show_baseline else None,
-        )
-        st.plotly_chart(fig_inertia, width="stretch")
-        st.session_state["export_figures_plotly"]["Comparison_Inertia"] = fig_inertia
+                if "AGNES" in st.session_state["clustering_results"]:
+                    res_ag = st.session_state["clustering_results"]["AGNES"]
+                    _render_single_clustering_block(
+                        "AGNES",
+                        res_ag,
+                        st.session_state["clustering_evaluations"]["AGNES"],
+                        X_scaled,
+                        pca_dim,
+                        int(random_state),
+                    )
+                    used_linkage = res_ag.params.get("linkage", ag_linkage)
+                    used_ag_k = int(res_ag.params.get("k", ag_k))
+                    try:
+                        Z, sampled, orig_n, used_n = compute_dendrogram_linkage(
+                            X_scaled, linkage_method=used_linkage, max_samples=150, random_state=int(random_state)
+                        )
+                        fig_dend = dendrogram_figure(
+                            Z,
+                            k=used_ag_k,
+                            linkage_method=used_linkage,
+                            sampled=sampled,
+                            original_n=orig_n,
+                            used_n=used_n,
+                            show_cut_line=show_cut,
+                        )
+                        st.pyplot(fig_dend)
+                        st.session_state["export_figures_mpl"]["AGNES_Dendrogram"] = _fig_to_png_bytes_mpl(fig_dend)
+                        plt.close(fig_dend)
+                        if sampled:
+                            st.caption(f"Dendrogram sampled to {used_n} of {orig_n} rows for readability.")
+                    except ValueError as err:
+                        st.warning(f"Dendrogram unavailable: {err}")
 
-        # Bar charts for Silhouette, ARI, V-measure, Timing
-        bar_cols = ["Silhouette"] + (["ARI", "V-measure"] if y_true is not None else []) + ["Time (s)"]
-        fig_bars = metrics_bar_comparison_figure(metrics_df, bar_cols, title="Evaluation Metrics & Execution Time")
-        st.plotly_chart(fig_bars, width="stretch")
-        st.session_state["export_figures_plotly"]["Comparison_Metrics"] = fig_bars
+        # --- 4. DIANA ---
+        if "DIANA" in selected_algos:
+            with st.expander("4. DIANA", expanded=True):
+                dn1, dn2 = st.columns(2)
+                dn_k = int(dn1.number_input("K (DIANA)", min_value=1, max_value=n_samples, key="dn_k"))
+                dn_seed = int(dn2.number_input("random_state (DIANA)", min_value=0, max_value=99999, value=int(random_state), key="dn_seed"))
+                if st.button("Run DIANA"):
+                    try:
+                        res = run_diana(X_scaled, k=dn_k, random_state=dn_seed)
+                        st.session_state["clustering_results"]["DIANA"] = res
+                        st.session_state["clustering_evaluations"]["DIANA"] = evaluation(
+                            X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
+                        )
+                    except ValueError as err:
+                        st.error(str(err))
 
-        fig_sizes_comp = cluster_sizes_comparison_figure({a: r.labels for a, r in results_map.items()})
-        st.plotly_chart(fig_sizes_comp, width="stretch")
-        st.session_state["export_figures_plotly"]["Comparison_Cluster_Sizes"] = fig_sizes_comp
+                if "DIANA" in st.session_state["clustering_results"]:
+                    _render_single_clustering_block(
+                        "DIANA",
+                        st.session_state["clustering_results"]["DIANA"],
+                        st.session_state["clustering_evaluations"]["DIANA"],
+                        X_scaled,
+                        pca_dim,
+                        int(random_state),
+                    )
 
-        st.markdown("#### Automated Summary")
-        st.success(generate_comparison_summary_text(metrics_df, has_label=y_true is not None, k=_k_label(results_map, k_curr)))
+        # --- 5. DBSCAN ---
+        if "DBSCAN" in selected_algos:
+            with st.expander("5. DBSCAN", expanded=True):
+                if n_samples < 2:
+                    st.warning("At least 2 samples are required for DBSCAN.")
+                else:
+                    dist_k, min_pts_ref = compute_k_distance(X_scaled)
+                    pos_dists = dist_k[dist_k > 0]
+                    default_eps = float(np.round(np.quantile(pos_dists, 0.90), 3)) if len(pos_dists) > 0 else 0.5
+                    max_dist = float(np.max(dist_k)) if len(dist_k) > 0 else 5.0
+
+                    st.markdown("##### Automatic Adaptive Search for K Clusters")
+                    ds1, ds2, ds3 = st.columns(3)
+                    db_target_k = int(ds1.number_input("Target K for search", min_value=1, max_value=20, key="db_tk"))
+                    db_max_noise = float(ds2.slider("Max noise (%)", min_value=1.0, max_value=50.0, value=10.0, step=1.0, key="db_noise"))
+                    db_mp_upper = max(50, min_pts_ref + 10)
+                    db_max_mp = int(
+                        ds3.number_input(
+                            "Max MinPts in grid",
+                            min_value=5,
+                            max_value=db_mp_upper,
+                            value=min(db_mp_upper, max(20, min_pts_ref + 5)),
+                            key="db_mpmax",
+                        )
+                    )
+
+                    if st.button("Search Best (EPS, MinPts) for Target K"):
+                        try:
+                            with st.spinner("Searching adaptive (EPS, MinPts) grid..."):
+                                search_res = cached_dbscan_search(
+                                    X_scaled,
+                                    target_k=db_target_k,
+                                    max_noise_pct=db_max_noise,
+                                    min_pts_max=db_max_mp,
+                                    random_state=int(random_state),
+                                )
+                            st.session_state["dbscan_search"] = search_res
+                            if search_res.best_eps is not None and search_res.best_min_pts is not None:
+                                st.session_state["db_manual_eps_slider"] = float(search_res.best_eps)
+                                st.session_state["db_manual_mp_slider"] = int(search_res.best_min_pts)
+                                res = run_dbscan(X_scaled, eps=search_res.best_eps, min_samples=search_res.best_min_pts)
+                                st.session_state["clustering_results"]["DBSCAN"] = res
+                                st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
+                                    X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
+                                )
+                        except ValueError as err:
+                            st.error(str(err))
+
+                    search_state = st.session_state.get("dbscan_search")
+                    if search_state is not None:
+                        st.info(search_state.message)
+                        if not search_state.candidates_df.empty:
+                            with st.expander("Candidate (EPS, MinPts) Pairs", expanded=False):
+                                st.dataframe(search_state.candidates_df.head(25).round(4), width="stretch", hide_index=True)
+
+                    st.markdown("##### Manual Controls & k-Distance Graph")
+                    dm1, dm2 = st.columns(2)
+                    eps_min = 0.001
+                    eps_max = max(0.5, round(max_dist * 1.2, 2))
+                    mp_max = max(2, min(60, n_samples - 1))
+                    st.session_state["db_manual_eps_slider"] = min(
+                        max(eps_min, float(st.session_state.get("db_manual_eps_slider", default_eps))), eps_max
+                    )
+                    st.session_state["db_manual_mp_slider"] = min(
+                        max(2, int(st.session_state.get("db_manual_mp_slider", min_pts_ref))), mp_max
+                    )
+                    eps_val = float(
+                        dm1.slider(
+                            "EPS (neighborhood radius)",
+                            min_value=eps_min,
+                            max_value=eps_max,
+                            step=max(0.001, round(max_dist / 100.0, 4)),
+                            format="%.4f",
+                            key="db_manual_eps_slider",
+                        )
+                    )
+                    if mp_max > 2:
+                        mp_val = int(
+                            dm2.slider(
+                                "MinPts (min_samples)",
+                                min_value=2,
+                                max_value=mp_max,
+                                step=1,
+                                key="db_manual_mp_slider",
+                            )
+                        )
+                    else:
+                        mp_val = int(
+                            dm2.number_input(
+                                "MinPts (min_samples)",
+                                min_value=2,
+                                max_value=2,
+                                step=1,
+                                disabled=True,
+                                key="db_manual_mp_slider",
+                            )
+                        )
+
+                    if st.button("Run DBSCAN with Manual Parameters"):
+                        try:
+                            res = run_dbscan(X_scaled, eps=eps_val, min_samples=mp_val)
+                            st.session_state["clustering_results"]["DBSCAN"] = res
+                            st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
+                                X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
+                            )
+                        except ValueError as err:
+                            st.error(str(err))
+
+                    if "DBSCAN" in st.session_state["clustering_results"]:
+                        res_db = st.session_state["clustering_results"]["DBSCAN"]
+                        ev_db = st.session_state["clustering_evaluations"]["DBSCAN"]
+                        if ev_db["Clusters"] == 0:
+                            st.warning("DBSCAN classified every point as noise (-1). Increase EPS or lower MinPts.")
+                        _render_single_clustering_block(
+                            "DBSCAN",
+                            res_db,
+                            ev_db,
+                            X_scaled,
+                            pca_dim,
+                            int(random_state),
+                        )
+                        fig_kdist = k_distance_figure(
+                            dist_k,
+                            min_pts_ref=min_pts_ref,
+                            chosen_eps=float(res_db.params.get("eps", eps_val)),
+                        )
+                        st.plotly_chart(fig_kdist, width="stretch")
+                        st.session_state["export_figures_plotly"]["DBSCAN_k_distance"] = fig_kdist
+
+    # TAB 4: COMPARISON
+    # ===========================================================================
+    # --- COMPARISON SUB-TAB ---
+    with sub_cluster_compare:
+        st.subheader("Clustering Methods Comparison")
+        results_map: dict[str, ClusteringResult] = {
+            k_alg: v for k_alg, v in st.session_state["clustering_results"].items() if k_alg in selected_algos
+        }
+        eval_map: dict[str, dict[str, Any]] = {
+            k_alg: v for k_alg, v in st.session_state["clustering_evaluations"].items() if k_alg in selected_algos
+        }
+
+        if not results_map:
+            st.info("No clustering results yet. Run one or more algorithms in the **Clustering** tab (or click **Run All Selected**).")
+        else:
+            comp_dim_choice = st.radio("Comparison scatter projection", options=["2D PCA", "3D PCA"], horizontal=True, key="comp_dim")
+            comp_dim = 3 if comp_dim_choice == "3D PCA" else 2
+
+            st.markdown("#### Side-by-Side Cluster Projections")
+            algo_items = list(results_map.items())
+            for i in range(0, len(algo_items), 2):
+                cols = st.columns(2)
+                for j, col_ui in enumerate(cols):
+                    if i + j < len(algo_items):
+                        algo_name, res = algo_items[i + j]
+                        with col_ui:
+                            fig_c, _ = pca_scatter_figure(
+                                X_scaled,
+                                res.labels,
+                                algorithm_name=algo_name,
+                                centers=res.centers,
+                                medoid_indices=res.medoid_indices,
+                                dim=comp_dim,
+                                random_state=int(random_state),
+                            )
+                            st.plotly_chart(fig_c, width="stretch", key=f"comp_pca_{algo_name}_{comp_dim}")
+
+            st.markdown("#### Quantitative Metrics Table")
+            metrics_df = build_clustering_metrics_table(eval_map)
+            st.dataframe(metrics_df.round(4), width="stretch")
+
+            st.markdown("#### Parameters Used per Algorithm")
+            params_rows = [{"Algorithm": name, **{k: str(v) for k, v in res.params.items()}} for name, res in results_map.items()]
+            params_df = pd.DataFrame(params_rows).set_index("Algorithm")
+            st.dataframe(params_df, width="stretch")
+
+            # Inertia Histogram (with K=1 baseline from TP2)
+            baseline_inertia = float(((X_scaled - X_scaled.mean(axis=0)) ** 2).sum())
+            show_baseline = st.checkbox("Show K=1 baseline inertia line (TP2)", value=True)
+            fig_inertia = inertia_histogram_figure(
+                metrics_df,
+                baseline_k1_inertia=baseline_inertia if show_baseline else None,
+            )
+            st.plotly_chart(fig_inertia, width="stretch")
+            st.session_state["export_figures_plotly"]["Comparison_Inertia"] = fig_inertia
+
+            # Bar charts for Silhouette, ARI, V-measure, Timing
+            bar_cols = ["Silhouette"] + (["ARI", "V-measure"] if y_true is not None else []) + ["Time (s)"]
+            fig_bars = metrics_bar_comparison_figure(metrics_df, bar_cols, title="Evaluation Metrics & Execution Time")
+            st.plotly_chart(fig_bars, width="stretch")
+            st.session_state["export_figures_plotly"]["Comparison_Metrics"] = fig_bars
+
+            fig_sizes_comp = cluster_sizes_comparison_figure({a: r.labels for a, r in results_map.items()})
+            st.plotly_chart(fig_sizes_comp, width="stretch")
+            st.session_state["export_figures_plotly"]["Comparison_Cluster_Sizes"] = fig_sizes_comp
+
+            st.markdown("#### Automated Summary")
+            st.success(generate_comparison_summary_text(metrics_df, has_label=y_true is not None, k=_k_label(results_map, k_curr)))
 
 # ===========================================================================
-# TAB 5: CLASSIFICATION (KNN & CART)
+# TAB 3: CLASSIFICATION (KNN | CART | COMPARISON)
 # ===========================================================================
-with tab_supervised:
+with tab_classification:
     st.subheader("Supervised Classification (KNN & CART)")
     if label_col is None or y_true is None:
         st.warning(
@@ -1314,7 +1321,7 @@ with tab_supervised:
                     "Precision, Recall, and F-measure use **macro averaging (`average='macro'`)**."
                 )
 
-            sub_knn, sub_cart = st.tabs(["KNN (K-Nearest Neighbors)", "CART (Decision Tree)"])
+            sub_knn, sub_cart, sub_clf_compare = st.tabs(["KNN", "CART", "Comparison"])
 
             # --- KNN SUB-TAB ---
             with sub_knn:
@@ -1376,7 +1383,8 @@ with tab_supervised:
 
                     st.markdown(f"#### Metrics Table (`{sweep_res.averaging}`)")
                     styled_knn = sweep_res.results_df.round(4).style.highlight_max(
-                        subset=["CV Precision"], color="#dcfce7"
+                        subset=["CV Precision"],
+                        props="background-color: #dcfce7; color: #0f172a; font-weight: 600;",
                     )
                     st.dataframe(styled_knn, width="stretch")
 
@@ -1510,8 +1518,128 @@ with tab_supervised:
                     with st.expander("Text Decision Rules (export_text)"):
                         st.code(cart_res.tree_rules, language="text")
 
+            # --- CLASSIFICATION COMPARISON SUB-TAB ---
+            with sub_clf_compare:
+                knn_cmp: Optional[KNNSweepResult] = st.session_state.get("knn_result")
+                cart_cmp: Optional[CARTResult] = st.session_state.get("cart_result")
+
+                if knn_cmp is None or cart_cmp is None:
+                    missing_models = []
+                    if knn_cmp is None:
+                        missing_models.append("**KNN**")
+                    if cart_cmp is None:
+                        missing_models.append("**CART**")
+                    st.info(
+                        f"Run {' and '.join(missing_models)} in the previous sub-tab(s) to compare KNN and CART."
+                    )
+                else:
+                    cmp_k = int(
+                        st.selectbox(
+                            "Select KNN k for comparison",
+                            options=list(knn_cmp.results_df.index),
+                            index=list(knn_cmp.results_df.index).index(knn_cmp.best_k_f1),
+                            key="clf_cmp_k",
+                        )
+                    )
+                    if (
+                        abs(knn_cmp.test_size - cart_cmp.test_size) > 1e-9
+                        or knn_cmp.random_state != cart_cmp.random_state
+                    ):
+                        st.warning(
+                            f"KNN used `test_size={knn_cmp.test_size:.2f}, seed={knn_cmp.random_state}` while "
+                            f"CART used `test_size={cart_cmp.test_size:.2f}, seed={cart_cmp.random_state}`. "
+                            "For a strictly fair comparison, use the same test split and seed in both tabs."
+                        )
+                    else:
+                        st.caption(
+                            f"Both models evaluated on the same stratified test split "
+                            f"(`test_size={cart_cmp.test_size:.2f}`, `seed={cart_cmp.random_state}`, "
+                            f"`N_test={len(knn_cmp.y_test)}`, averaging: `{cart_cmp.metrics['averaging']}`)."
+                        )
+
+                    # 1. Classification Reports (TP7 Cell 8)
+                    st.markdown("#### Classification Reports (Test Set)")
+                    rep_col1, rep_col2 = st.columns(2)
+                    with rep_col1:
+                        st.markdown(f"**KNN (k = {cmp_k})**")
+                        knn_rep = classification_report(
+                            knn_cmp.y_test,
+                            knn_cmp.predictions[cmp_k],
+                            labels=[str(c) for c in knn_cmp.classes],
+                            target_names=[str(c) for c in knn_cmp.classes],
+                            zero_division=0,
+                        )
+                        st.code(knn_rep, language="text")
+                    with rep_col2:
+                        st.markdown("**CART**")
+                        if cart_cmp.y_test is not None and cart_cmp.y_pred is not None:
+                            cart_rep = classification_report(
+                                cart_cmp.y_test,
+                                cart_cmp.y_pred,
+                                labels=[str(c) for c in cart_cmp.classes],
+                                target_names=[str(c) for c in cart_cmp.classes],
+                                zero_division=0,
+                            )
+                            st.code(cart_rep, language="text")
+                        else:
+                            st.caption("Re-run CART to display per-class classification report.")
+
+                    # 2. Side-by-Side Confusion Matrices (TP7 Cell 8)
+                    st.markdown("#### Side-by-Side Confusion Matrices")
+                    cm_c1, cm_c2 = st.columns(2)
+                    with cm_c1:
+                        fig_cmp_knn_cm = confusion_matrix_figure(
+                            knn_cmp.confusion_matrices[cmp_k],
+                            classes=knn_cmp.classes,
+                            title=f"Confusion Matrix - KNN (k = {cmp_k})",
+                            color_scale="Blues",
+                        )
+                        st.plotly_chart(fig_cmp_knn_cm, width="stretch", key="cmp_cm_knn")
+                    with cm_c2:
+                        fig_cmp_cart_cm = confusion_matrix_figure(
+                            cart_cmp.metrics["confusion_matrix"],
+                            classes=cart_cmp.classes,
+                            title="Confusion Matrix - CART",
+                            color_scale="Greens",
+                        )
+                        st.plotly_chart(fig_cmp_cart_cm, width="stretch", key="cmp_cm_cart")
+
+                    # 3. Performance Comparison Table (TP7 Cell 9)
+                    st.markdown("#### Performance Comparison Table (Test Set)")
+                    knn_row = knn_cmp.results_df.loc[cmp_k]
+                    clf_comp_df = pd.DataFrame(
+                        {
+                            f"KNN (k = {cmp_k})": {
+                                "Accuracy": float(knn_row["Accuracy"]),
+                                "Precision": float(knn_row["Precision"]),
+                                "Recall": float(knn_row["Recall"]),
+                                "F-measure": float(knn_row["F-measure"]),
+                            },
+                            "CART": {
+                                "Accuracy": float(cart_cmp.metrics["Accuracy"]),
+                                "Precision": float(cart_cmp.metrics["Precision"]),
+                                "Recall": float(cart_cmp.metrics["Recall"]),
+                                "F-measure": float(cart_cmp.metrics["F-measure"]),
+                            },
+                        }
+                    ).T
+                    st.dataframe(
+                        clf_comp_df.round(4).style.highlight_max(
+                            props="background-color: #dcfce7; color: #0f172a; font-weight: 600;"
+                        ),
+                        width="stretch",
+                    )
+
+                    # 4. Grouped Bar Chart (TP7 Cell 9)
+                    fig_clf_comp = classification_comparison_figure(
+                        clf_comp_df,
+                        title=f"Performance Comparison: KNN (k = {cmp_k}) vs CART",
+                    )
+                    st.plotly_chart(fig_clf_comp, width="stretch", key="cmp_clf_bars")
+                    st.session_state["export_figures_plotly"]["Classification_KNN_vs_CART"] = fig_clf_comp
+
 # ===========================================================================
-# TAB 6: EXPORT
+# TAB 4: EXPORT
 # ===========================================================================
 with tab_export:
     st.subheader("Export Results, Figures & Run Report")
@@ -1598,7 +1726,7 @@ with tab_export:
     plotly_figs: dict[str, Any] = st.session_state.get("export_figures_plotly", {})
 
     if not mpl_figs and not plotly_figs:
-        st.caption("Visit the Choose K, Clustering, Comparison, or Classification tabs to generate figures for export.")
+        st.caption("Visit the Clustering or Classification tabs to generate figures for export.")
     else:
         for name, png_bytes in mpl_figs.items():
             st.download_button(

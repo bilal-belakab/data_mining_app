@@ -39,6 +39,8 @@ class KNNSweepResult:
     y_train: np.ndarray
     y_test: np.ndarray
     test_indices: np.ndarray
+    test_size: float = 0.20
+    random_state: int = 42
 
 
 def knn_predict(
@@ -229,6 +231,8 @@ def run_knn_sweep(
         y_train=y_train,
         y_test=y_test,
         test_indices=X_test.index.to_numpy(),
+        test_size=float(test_size),
+        random_state=int(random_state),
     )
 
 
