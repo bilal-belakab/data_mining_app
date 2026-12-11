@@ -248,6 +248,23 @@ def _apply_global_k(new_k: int, max_k: int) -> None:
     st.session_state["global_k_input"] = clamped
 
 
+def _choose_best_k(k_res) -> tuple[Optional[int], Optional[str]]:
+    """Pick the best K between automatic Elbow K and Best Silhouette K."""
+    elbow_k = k_res.elbow_k
+    sil_k = k_res.silhouette_k
+    if sil_k is not None and k_res.best_silhouette_score is not None:
+        if elbow_k is None or elbow_k < 2:
+            return int(sil_k), "silhouette"
+        df_res = k_res.results_df
+        elbow_rows = df_res.loc[df_res["k"] == elbow_k, "silhouette"].dropna()
+        if elbow_rows.empty or float(k_res.best_silhouette_score) > float(elbow_rows.iloc[0]):
+            return int(sil_k), "silhouette"
+        return int(elbow_k), "elbow"
+    if elbow_k is not None:
+        return int(elbow_k), "elbow"
+    return None, None
+
+
 def _k_label(results: dict[str, ClusteringResult], k_global: int) -> str:
     """The K shown in summaries must match the K actually used by each run."""
     used = {res.params["k"] for res in results.values() if "k" in res.params}
@@ -315,6 +332,18 @@ def _render_single_clustering_block(
     if algo_name == "K-Medoids" and result.medoid_indices is not None and raw_df_subset is not None:
         with st.expander("View Real Medoid Samples (cleaned feature values)"):
             st.dataframe(raw_df_subset.iloc[result.medoid_indices], width="stretch")
+
+
+@st.cache_resource(show_spinner=False)
+def _can_export_plotly_png() -> bool:
+    """Return True if Plotly static PNG export (Kaleido) is available and working."""
+    try:
+        import plotly.graph_objects as go
+
+        go.Figure().to_image(format="png", width=100, height=100)
+        return True
+    except Exception:
+        return False
 
 
 def _fig_to_png_bytes_mpl(fig: plt.Figure) -> bytes:
@@ -575,6 +604,8 @@ with st.sidebar:
 
     st.header("4. Global Clustering Settings")
     max_global_k = max(2, min(30, len(df_raw) - 1))
+    if "pending_global_k" in st.session_state:
+        _apply_global_k(st.session_state.pop("pending_global_k"), max_global_k)
     st.session_state["global_k"] = max(2, min(max_global_k, int(st.session_state["global_k"])))
     if "global_k_input" not in st.session_state:
         st.session_state["global_k_input"] = int(st.session_state["global_k"])
@@ -742,14 +773,31 @@ if st.session_state.get("last_synced_k_curr") != k_curr:
     st.session_state["clustering_evaluations"] = {}
     st.session_state["dbscan_search"] = None
 
+# Streamlit drops a widget's state while the widget is not rendered (e.g. the algorithm was
+# unticked in the sidebar). Restore the K defaults, otherwise the box reappears as min_value=1.
+for _k_key in ("km_k", "md_k", "ag_k", "dn_k"):
+    if _k_key not in st.session_state:
+        st.session_state[_k_key] = max(1, min(n_samples, k_curr))
+if "db_tk" not in st.session_state:
+    st.session_state["db_tk"] = max(1, min(20, k_curr))
+
 # ===========================================================================
 # TAB 2: CHOOSE K
 # ===========================================================================
 with tab_k:
     st.subheader("Determining Optimal K (Elbow + Silhouette)")
     kc1, kc2, kc3 = st.columns(3)
-    k_min = int(kc1.number_input("Min K", min_value=1, max_value=5, value=1, step=1))
-    k_max = int(kc2.number_input("Max K", min_value=3, max_value=min(25, max(3, n_samples - 1)), value=min(10, max(3, n_samples - 1)), step=1))
+    max_k_allowed = max(2, min(25, n_samples - 1))
+    k_min = int(kc1.number_input("Min K", min_value=1, max_value=min(5, max_k_allowed), value=1, step=1))
+    k_max = int(
+        kc2.number_input(
+            "Max K",
+            min_value=max(2, k_min),
+            max_value=max_k_allowed,
+            value=max(k_min, min(10, max_k_allowed)),
+            step=1,
+        )
+    )
     k_n_init = int(kc3.number_input("K-Means n_init", min_value=1, max_value=50, value=10, step=1))
 
     try:
@@ -763,8 +811,14 @@ with tab_k:
         for note in k_res.notes:
             st.caption(f"Note: {note}")
 
+        recommended_k, recommended_source = _choose_best_k(k_res)
+        if recommended_k is not None and st.session_state.get("auto_k_dataset_key") != dataset_key:
+            st.session_state["auto_k_dataset_key"] = dataset_key
+            st.session_state["pending_global_k"] = recommended_k
+            st.rerun()
+
         m1, m2, m3 = st.columns(3)
-        m1.metric("Automatic Elbow K (TP2 method)", str(k_res.elbow_k) if k_res.elbow_k else "N/A")
+        m1.metric("Automatic Elbow K", str(k_res.elbow_k) if k_res.elbow_k else "N/A")
         m2.metric(
             "Best Silhouette K",
             str(k_res.silhouette_k) if k_res.silhouette_k else "N/A",
@@ -776,13 +830,14 @@ with tab_k:
         if k_res.elbow_k:
             b1.button(
                 f"Use Elbow K = {k_res.elbow_k} for all algorithms",
-                type="primary",
+                type="primary" if recommended_source == "elbow" else "secondary",
                 on_click=_apply_global_k,
                 args=(int(k_res.elbow_k), max_global_k),
             )
         if k_res.silhouette_k:
             b2.button(
                 f"Use Silhouette K = {k_res.silhouette_k} for all algorithms",
+                type="primary" if recommended_source == "silhouette" else "secondary",
                 on_click=_apply_global_k,
                 args=(int(k_res.silhouette_k), max_global_k),
             )
@@ -876,6 +931,8 @@ with tab_cluster:
                             else:
                                 dist_k, mp_ref = compute_k_distance(X_scaled)
                                 fallback_eps = float(np.quantile(dist_k[dist_k > 0], 0.90)) if np.any(dist_k > 0) else 0.5
+                                st.session_state["db_manual_eps_slider"] = float(fallback_eps)
+                                st.session_state["db_manual_mp_slider"] = int(mp_ref)
                                 res = run_dbscan(X_scaled, eps=fallback_eps, min_samples=mp_ref)
                         else:
                             continue
@@ -965,34 +1022,37 @@ with tab_cluster:
                     st.error(str(err))
 
             if "AGNES" in st.session_state["clustering_results"]:
+                res_ag = st.session_state["clustering_results"]["AGNES"]
                 _render_single_clustering_block(
                     "AGNES",
-                    st.session_state["clustering_results"]["AGNES"],
+                    res_ag,
                     st.session_state["clustering_evaluations"]["AGNES"],
                     X_scaled,
                     pca_dim,
                     int(random_state),
                 )
-            try:
-                Z, sampled, orig_n, used_n = compute_dendrogram_linkage(
-                    X_scaled, linkage_method=ag_linkage, max_samples=150, random_state=int(random_state)
-                )
-                fig_dend = dendrogram_figure(
-                    Z,
-                    k=ag_k,
-                    linkage_method=ag_linkage,
-                    sampled=sampled,
-                    original_n=orig_n,
-                    used_n=used_n,
-                    show_cut_line=show_cut,
-                )
-                st.pyplot(fig_dend)
-                st.session_state["export_figures_mpl"]["AGNES_Dendrogram"] = _fig_to_png_bytes_mpl(fig_dend)
-                plt.close(fig_dend)
-                if sampled:
-                    st.caption(f"Dendrogram sampled to {used_n} of {orig_n} rows for readability.")
-            except ValueError as err:
-                st.warning(f"Dendrogram unavailable: {err}")
+                used_linkage = res_ag.params.get("linkage", ag_linkage)
+                used_ag_k = int(res_ag.params.get("k", ag_k))
+                try:
+                    Z, sampled, orig_n, used_n = compute_dendrogram_linkage(
+                        X_scaled, linkage_method=used_linkage, max_samples=150, random_state=int(random_state)
+                    )
+                    fig_dend = dendrogram_figure(
+                        Z,
+                        k=used_ag_k,
+                        linkage_method=used_linkage,
+                        sampled=sampled,
+                        original_n=orig_n,
+                        used_n=used_n,
+                        show_cut_line=show_cut,
+                    )
+                    st.pyplot(fig_dend)
+                    st.session_state["export_figures_mpl"]["AGNES_Dendrogram"] = _fig_to_png_bytes_mpl(fig_dend)
+                    plt.close(fig_dend)
+                    if sampled:
+                        st.caption(f"Dendrogram sampled to {used_n} of {orig_n} rows for readability.")
+                except ValueError as err:
+                    st.warning(f"Dendrogram unavailable: {err}")
 
     # --- 4. DIANA ---
     if "DIANA" in selected_algos:
@@ -1023,99 +1083,131 @@ with tab_cluster:
     # --- 5. DBSCAN ---
     if "DBSCAN" in selected_algos:
         with st.expander("5. DBSCAN", expanded=True):
-            dist_k, min_pts_ref = compute_k_distance(X_scaled)
-            pos_dists = dist_k[dist_k > 0]
-            default_eps = float(np.round(np.quantile(pos_dists, 0.90), 3)) if len(pos_dists) > 0 else 0.5
-            max_dist = float(np.max(dist_k)) if len(dist_k) > 0 else 5.0
+            if n_samples < 2:
+                st.warning("At least 2 samples are required for DBSCAN.")
+            else:
+                dist_k, min_pts_ref = compute_k_distance(X_scaled)
+                pos_dists = dist_k[dist_k > 0]
+                default_eps = float(np.round(np.quantile(pos_dists, 0.90), 3)) if len(pos_dists) > 0 else 0.5
+                max_dist = float(np.max(dist_k)) if len(dist_k) > 0 else 5.0
 
-            st.markdown("##### Automatic Adaptive Search for K Clusters")
-            ds1, ds2, ds3 = st.columns(3)
-            db_target_k = int(ds1.number_input("Target K for search", min_value=1, max_value=20, key="db_tk"))
-            db_max_noise = float(ds2.slider("Max noise (%)", min_value=1.0, max_value=50.0, value=10.0, step=1.0, key="db_noise"))
-            db_max_mp = int(ds3.number_input("Max MinPts in grid", min_value=5, max_value=50, value=max(20, min_pts_ref + 5), key="db_mpmax"))
+                st.markdown("##### Automatic Adaptive Search for K Clusters")
+                ds1, ds2, ds3 = st.columns(3)
+                db_target_k = int(ds1.number_input("Target K for search", min_value=1, max_value=20, key="db_tk"))
+                db_max_noise = float(ds2.slider("Max noise (%)", min_value=1.0, max_value=50.0, value=10.0, step=1.0, key="db_noise"))
+                db_mp_upper = max(50, min_pts_ref + 10)
+                db_max_mp = int(
+                    ds3.number_input(
+                        "Max MinPts in grid",
+                        min_value=5,
+                        max_value=db_mp_upper,
+                        value=min(db_mp_upper, max(20, min_pts_ref + 5)),
+                        key="db_mpmax",
+                    )
+                )
 
-            if st.button("Search Best (EPS, MinPts) for Target K"):
-                with st.spinner("Searching adaptive (EPS, MinPts) grid..."):
-                    search_res = cached_dbscan_search(
+                if st.button("Search Best (EPS, MinPts) for Target K"):
+                    try:
+                        with st.spinner("Searching adaptive (EPS, MinPts) grid..."):
+                            search_res = cached_dbscan_search(
+                                X_scaled,
+                                target_k=db_target_k,
+                                max_noise_pct=db_max_noise,
+                                min_pts_max=db_max_mp,
+                                random_state=int(random_state),
+                            )
+                        st.session_state["dbscan_search"] = search_res
+                        if search_res.best_eps is not None and search_res.best_min_pts is not None:
+                            st.session_state["db_manual_eps_slider"] = float(search_res.best_eps)
+                            st.session_state["db_manual_mp_slider"] = int(search_res.best_min_pts)
+                            res = run_dbscan(X_scaled, eps=search_res.best_eps, min_samples=search_res.best_min_pts)
+                            st.session_state["clustering_results"]["DBSCAN"] = res
+                            st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
+                                X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
+                            )
+                    except ValueError as err:
+                        st.error(str(err))
+
+                search_state = st.session_state.get("dbscan_search")
+                if search_state is not None:
+                    st.info(search_state.message)
+                    if not search_state.candidates_df.empty:
+                        with st.expander("Candidate (EPS, MinPts) Pairs", expanded=False):
+                            st.dataframe(search_state.candidates_df.head(25).round(4), width="stretch", hide_index=True)
+
+                st.markdown("##### Manual Controls & k-Distance Graph")
+                dm1, dm2 = st.columns(2)
+                eps_min = 0.001
+                eps_max = max(0.5, round(max_dist * 1.2, 2))
+                mp_max = max(2, min(60, n_samples - 1))
+                st.session_state["db_manual_eps_slider"] = min(
+                    max(eps_min, float(st.session_state.get("db_manual_eps_slider", default_eps))), eps_max
+                )
+                st.session_state["db_manual_mp_slider"] = min(
+                    max(2, int(st.session_state.get("db_manual_mp_slider", min_pts_ref))), mp_max
+                )
+                eps_val = float(
+                    dm1.slider(
+                        "EPS (neighborhood radius)",
+                        min_value=eps_min,
+                        max_value=eps_max,
+                        step=max(0.001, round(max_dist / 100.0, 4)),
+                        format="%.4f",
+                        key="db_manual_eps_slider",
+                    )
+                )
+                if mp_max > 2:
+                    mp_val = int(
+                        dm2.slider(
+                            "MinPts (min_samples)",
+                            min_value=2,
+                            max_value=mp_max,
+                            step=1,
+                            key="db_manual_mp_slider",
+                        )
+                    )
+                else:
+                    mp_val = int(
+                        dm2.number_input(
+                            "MinPts (min_samples)",
+                            min_value=2,
+                            max_value=2,
+                            step=1,
+                            disabled=True,
+                            key="db_manual_mp_slider",
+                        )
+                    )
+
+                if st.button("Run DBSCAN with Manual Parameters"):
+                    try:
+                        res = run_dbscan(X_scaled, eps=eps_val, min_samples=mp_val)
+                        st.session_state["clustering_results"]["DBSCAN"] = res
+                        st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
+                            X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
+                        )
+                    except ValueError as err:
+                        st.error(str(err))
+
+                if "DBSCAN" in st.session_state["clustering_results"]:
+                    res_db = st.session_state["clustering_results"]["DBSCAN"]
+                    ev_db = st.session_state["clustering_evaluations"]["DBSCAN"]
+                    if ev_db["Clusters"] == 0:
+                        st.warning("DBSCAN classified every point as noise (-1). Increase EPS or lower MinPts.")
+                    _render_single_clustering_block(
+                        "DBSCAN",
+                        res_db,
+                        ev_db,
                         X_scaled,
-                        target_k=db_target_k,
-                        max_noise_pct=db_max_noise,
-                        min_pts_max=db_max_mp,
-                        random_state=int(random_state),
+                        pca_dim,
+                        int(random_state),
                     )
-                st.session_state["dbscan_search"] = search_res
-                if search_res.best_eps is not None and search_res.best_min_pts is not None:
-                    st.session_state["db_manual_eps_slider"] = float(search_res.best_eps)
-                    st.session_state["db_manual_mp_slider"] = int(search_res.best_min_pts)
-                    res = run_dbscan(X_scaled, eps=search_res.best_eps, min_samples=search_res.best_min_pts)
-                    st.session_state["clustering_results"]["DBSCAN"] = res
-                    st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
-                        X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
+                    fig_kdist = k_distance_figure(
+                        dist_k,
+                        min_pts_ref=min_pts_ref,
+                        chosen_eps=float(res_db.params.get("eps", eps_val)),
                     )
-
-            search_state = st.session_state.get("dbscan_search")
-            if search_state is not None:
-                st.info(search_state.message)
-                if not search_state.candidates_df.empty:
-                    with st.expander("Candidate (EPS, MinPts) Pairs", expanded=False):
-                        st.dataframe(search_state.candidates_df.head(25).round(4), width="stretch", hide_index=True)
-
-            st.markdown("##### Manual Controls & k-Distance Graph")
-            dm1, dm2 = st.columns(2)
-            eps_max = max(0.5, round(max_dist * 1.2, 2))
-            mp_max = max(20, min(60, n_samples - 1))
-            st.session_state["db_manual_eps_slider"] = min(
-                max(0.01, float(st.session_state.get("db_manual_eps_slider", default_eps))), eps_max
-            )
-            st.session_state["db_manual_mp_slider"] = min(
-                max(2, int(st.session_state.get("db_manual_mp_slider", min_pts_ref))), mp_max
-            )
-            eps_val = float(
-                dm1.slider(
-                    "EPS (neighborhood radius)",
-                    min_value=0.01,
-                    max_value=eps_max,
-                    step=max(0.01, round(max_dist / 100.0, 3)),
-                    key="db_manual_eps_slider",
-                )
-            )
-            mp_val = int(
-                dm2.slider(
-                    "MinPts (min_samples)",
-                    min_value=2,
-                    max_value=mp_max,
-                    step=1,
-                    key="db_manual_mp_slider",
-                )
-            )
-
-            fig_kdist = k_distance_figure(dist_k, min_pts_ref=min_pts_ref, chosen_eps=eps_val)
-            st.plotly_chart(fig_kdist, width="stretch")
-            st.session_state["export_figures_plotly"]["DBSCAN_k_distance"] = fig_kdist
-
-            if st.button("Run DBSCAN with Manual Parameters"):
-                try:
-                    res = run_dbscan(X_scaled, eps=eps_val, min_samples=mp_val)
-                    st.session_state["clustering_results"]["DBSCAN"] = res
-                    st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
-                        X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
-                    )
-                except ValueError as err:
-                    st.error(str(err))
-
-            if "DBSCAN" in st.session_state["clustering_results"]:
-                res_db = st.session_state["clustering_results"]["DBSCAN"]
-                ev_db = st.session_state["clustering_evaluations"]["DBSCAN"]
-                if ev_db["Clusters"] == 0:
-                    st.warning("DBSCAN classified every point as noise (-1). Increase EPS or lower MinPts.")
-                _render_single_clustering_block(
-                    "DBSCAN",
-                    res_db,
-                    ev_db,
-                    X_scaled,
-                    pca_dim,
-                    int(random_state),
-                )
+                    st.plotly_chart(fig_kdist, width="stretch")
+                    st.session_state["export_figures_plotly"]["DBSCAN_k_distance"] = fig_kdist
 
 # ===========================================================================
 # TAB 4: COMPARISON
@@ -1212,7 +1304,11 @@ with tab_supervised:
                     options=valid_classes,
                     index=min(1, len(valid_classes) - 1),
                 )
-            else:
+            if st.session_state.get("last_pos_class") != pos_class:
+                st.session_state["last_pos_class"] = pos_class
+                st.session_state["knn_result"] = None
+                st.session_state["cart_result"] = None
+            if not is_binary:
                 st.info(
                     f"Multiclass problem detected ({len(valid_classes)} classes: {', '.join(valid_classes)}). "
                     "Precision, Recall, and F-measure use **macro averaging (`average='macro'`)**."
@@ -1226,7 +1322,9 @@ with tab_supervised:
                 knn_test_size = float(kc1.slider("Test split", 0.10, 0.40, 0.20, 0.05, key="knn_ts"))
                 knn_seed = int(kc2.number_input("Seed", 0, 99999, int(random_state), key="knn_seed"))
                 knn_k_min = int(kc3.number_input("k min", 1, 15, 1, key="knn_kmin"))
-                knn_k_max = int(kc4.number_input("k max", 2, 30, 10, key="knn_kmax"))
+                if "knn_kmax" in st.session_state and int(st.session_state["knn_kmax"]) < knn_k_min:
+                    st.session_state["knn_kmax"] = knn_k_min
+                knn_k_max = int(kc4.number_input("k max", max(2, knn_k_min), 30, max(knn_k_min, 10), key="knn_kmax"))
                 knn_scaler = kc5.selectbox("Scaler (fit on train only)", ["minmax", "standard", "none"], index=0, key="knn_sc")
 
                 if st.button("Run KNN Sweep", type="primary"):
@@ -1251,6 +1349,7 @@ with tab_supervised:
                     best_k_p = sweep_res.best_k_precision
                     best_k_a = sweep_res.best_k_accuracy
                     best_k_f = sweep_res.best_k_f1
+                    default_k = best_k_f  # balanced criterion; precision alone favours k that rarely predicts "positive"
 
                     km1, km2, km3, km4 = st.columns(4)
                     km1.metric("Best k (Precision)", f"k = {best_k_p}", delta=f"{sweep_res.results_df.loc[best_k_p, 'Precision']:.3f}")
@@ -1259,7 +1358,10 @@ with tab_supervised:
                     km4.metric("Hand-written == sklearn", "Yes" if sweep_res.handwritten_matches_sklearn else "Differs on ties")
 
                     st.caption(
-                        "Best k is chosen by cross-validation on the training set; the scores above are on the test set."
+                        "Best k is chosen by 5-fold cross-validation on the training set; the scores above are on the test set. "
+                        "The confusion matrix and the explanation below default to the k with the best CV F-measure: "
+                        "Precision alone can be maximised by a k that rarely predicts the positive class "
+                        "(this happens with even k, where ties go to the first class alphabetically)."
                     )
 
                     p1, p2 = st.columns(2)
@@ -1281,7 +1383,7 @@ with tab_supervised:
                     chosen_k_cm = st.selectbox(
                         "Inspect confusion matrix for k =",
                         options=list(sweep_res.results_df.index),
-                        index=list(sweep_res.results_df.index).index(best_k_p),
+                        index=list(sweep_res.results_df.index).index(default_k),
                     )
                     cm_col1, cm_col2 = st.columns([1, 1])
                     with cm_col1:
@@ -1312,7 +1414,7 @@ with tab_supervised:
                         ex2.selectbox(
                             "k for explanation",
                             options=list(sweep_res.results_df.index),
-                            index=list(sweep_res.results_df.index).index(best_k_p),
+                            index=list(sweep_res.results_df.index).index(default_k),
                             key="explain_k",
                         )
                     )
@@ -1386,7 +1488,7 @@ with tab_supervised:
                         fig_cv = cart_cv_alpha_figure(cart_res.cv_path_df, cart_res.selected_cv_alpha or 0.0)
                         st.plotly_chart(fig_cv, width="stretch")
 
-                    fig_tree = cart_tree_figure(cart_res.model, cart_res.feature_names, cart_res.classes)
+                    fig_tree = cart_tree_figure(cart_res.model, cart_res.feature_names, list(cart_res.model.classes_))
                     st.pyplot(fig_tree)
                     st.session_state["export_figures_mpl"]["CART_Tree"] = _fig_to_png_bytes_mpl(fig_tree)
                     plt.close(fig_tree)
@@ -1460,8 +1562,8 @@ with tab_export:
     st.markdown("#### 2. Markdown Summary Report")
     knn_best_dict = None
     if knn_exp is not None:
-        bk = knn_exp.best_k_precision
-        knn_best_dict = {"best_k_precision": bk, **{c: round(float(knn_exp.results_df.loc[bk, c]), 4) for c in knn_exp.results_df.columns}}
+        bk = knn_exp.best_k_f1
+        knn_best_dict = {"best_k_cv_f_measure": bk, **{c: round(float(knn_exp.results_df.loc[bk, c]), 4) for c in knn_exp.results_df.columns}}
     cart_exp: Optional[CARTResult] = st.session_state.get("cart_result")
     cart_summary_dict = None
     if cart_exp is not None:
@@ -1507,6 +1609,10 @@ with tab_export:
                 key=f"dl_mpl_{name}",
             )
 
+        can_png = _can_export_plotly_png()
+        if not can_png:
+            st.caption("Plotly `.png` export is disabled because `kaleido` is not available in this environment; `.html` export remains available.")
+
         for name, pfig in plotly_figs.items():
             c_html, c_png = st.columns(2)
             html_bytes = pfig.to_html(include_plotlyjs="cdn").encode("utf-8")
@@ -1517,10 +1623,18 @@ with tab_export:
                 mime="text/html",
                 key=f"dl_html_{name}",
             )
-            c_png.download_button(
-                f"Download {name} (.png)",
-                data=lambda fig=pfig: fig.to_image(format="png", width=1100, height=620),
-                file_name=f"{name}.png",
-                mime="image/png",
-                key=f"dl_png_{name}",
-            )
+            if can_png:
+                c_png.download_button(
+                    f"Download {name} (.png)",
+                    data=lambda fig=pfig: fig.to_image(format="png", width=1100, height=620),
+                    file_name=f"{name}.png",
+                    mime="image/png",
+                    key=f"dl_png_{name}",
+                )
+            else:
+                c_png.button(
+                    f"Download {name} (.png)",
+                    disabled=True,
+                    key=f"dl_png_disabled_{name}",
+                    help="Requires kaleido >= 1.0.0",
+                )

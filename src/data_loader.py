@@ -14,7 +14,7 @@ from typing import Iterable, Optional
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_numeric_dtype
+from pandas.api.types import is_bool_dtype, is_numeric_dtype
 from scipy.io import arff
 
 DEFAULT_MISSING_TOKENS: tuple[str, ...] = ("?", "", "NA", "N/A", "null")
@@ -29,6 +29,37 @@ class LoadedDataset:
     file_type: str
     detected_separator: Optional[str] = None
     warnings: tuple[str, ...] = ()
+
+
+def _default_column_type(series: pd.Series) -> str:
+    """'numeric' for real numeric dtypes; booleans are categorical (they cannot be subtracted/averaged)."""
+    if is_bool_dtype(series):
+        return "categorical"
+    return "numeric" if is_numeric_dtype(series) else "categorical"
+
+
+def _clean_column_names(names: Iterable) -> list[str]:
+    """Strip names and make them unique (a, a -> a, a_2) so df[col] always returns a Series."""
+    cleaned = [str(c).strip() for c in names]
+    seen: set[str] = set(cleaned)
+    used: dict[str, int] = {}
+    out: list[str] = []
+    for name in cleaned:
+        if name not in used:
+            used[name] = 1
+            out.append(name)
+            continue
+        n = used[name]
+        while True:
+            n += 1
+            candidate = f"{name}_{n}"
+            if candidate not in seen:
+                break
+        used[name] = n
+        seen.add(candidate)
+        used[candidate] = 1
+        out.append(candidate)
+    return out
 
 
 def detect_csv_separator(text_sample: str) -> str:
@@ -136,7 +167,7 @@ def load_csv_bytes(
     if not has_header:
         df.columns = [f"col_{i}" for i in range(df.shape[1])]
     else:
-        df.columns = [str(c).strip() for c in df.columns]
+        df.columns = _clean_column_names(df.columns)
 
     warnings_list: list[str] = []
     if df.shape[1] == 1 and separator == "auto":
@@ -179,7 +210,7 @@ def load_arff_bytes(
         raise ValueError(f"Failed to parse ARFF file '{file_name}': {exc}") from exc
 
     df = pd.DataFrame(data)
-    df.columns = [str(c).strip() for c in df.columns]
+    df.columns = _clean_column_names(df.columns)
     df = decode_and_clean_tokens(df, missing_tokens=missing_tokens)
     df = _try_coerce_numeric_strings(df)
     return LoadedDataset(df=df, file_name=file_name, file_type="arff")
@@ -201,7 +232,7 @@ def load_excel_bytes(
     if not has_header:
         df.columns = [f"col_{i}" for i in range(df.shape[1])]
     else:
-        df.columns = [str(c).strip() for c in df.columns]
+        df.columns = _clean_column_names(df.columns)
 
     df = decode_and_clean_tokens(df, missing_tokens=missing_tokens)
     df = _try_coerce_numeric_strings(df)
@@ -278,7 +309,7 @@ def infer_column_types(df: pd.DataFrame) -> dict[str, str]:
     """Infer initial column types ('numeric' or 'categorical') from a DataFrame."""
     types: dict[str, str] = {}
     for col in df.columns:
-        types[col] = "numeric" if is_numeric_dtype(df[col]) else "categorical"
+        types[col] = _default_column_type(df[col])
     return types
 
 
@@ -297,7 +328,7 @@ def build_column_overview(
         elif col in ignored_set or column_types.get(col) == "ignore":
             roles.append("ignored")
         else:
-            roles.append(column_types.get(col, "numeric" if is_numeric_dtype(df[col]) else "categorical"))
+            roles.append(column_types.get(col, _default_column_type(df[col])))
 
     overview = pd.DataFrame(
         {
@@ -319,7 +350,7 @@ def compute_five_number_summary(df: pd.DataFrame, numeric_cols: list[str]) -> pd
 
     rows = []
     for col in numeric_cols:
-        s = pd.to_numeric(df[col], errors="coerce").dropna()
+        s = pd.to_numeric(df[col], errors="coerce").dropna().astype(float)
         if s.empty:
             rows.append(
                 {

@@ -140,8 +140,10 @@ def generate_comparison_summary_text(
         noise = float(metrics_df.loc["DBSCAN", "Noise (%)"])
         lines.append(f"- **DBSCAN Noise:** `{noise:.2f}%` of points labeled as outliers (`-1`).")
 
-    fastest_algo = str(metrics_df["Time (s)"].idxmin())
-    lines.append(f"- **Fastest Execution:** `{fastest_algo}` (`{metrics_df.loc[fastest_algo, 'Time (s)']:.4f}s`).")
+    valid_time = metrics_df["Time (s)"].dropna()
+    if not valid_time.empty:
+        fastest_algo = str(valid_time.idxmin())
+        lines.append(f"- **Fastest Execution:** `{fastest_algo}` (`{valid_time.min():.4f}s`).")
     return "\n".join(lines)
 
 
@@ -204,7 +206,7 @@ def build_markdown_run_report(
         parts.append("")
         parts.append("## 3. Supervised Classification")
         if knn_best_row:
-            parts.append(f"- **KNN (best by precision):** {knn_best_row}")
+            parts.append(f"- **KNN (best k by CV F-measure; scores on the test set):** {knn_best_row}")
         if cart_summary:
             parts.append(f"- **CART:** {cart_summary}")
 

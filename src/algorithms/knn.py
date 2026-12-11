@@ -153,10 +153,12 @@ def run_knn_sweep(
     ]
     X_train, X_test, Xtr, Xte, y_train, y_test = prepare(X_train, y_train, X_test, y_test)
 
+    if int(k_min) > int(k_max):
+        raise ValueError(f"k min ({k_min}) must be <= k max ({k_max}).")
     eff_k_min = max(1, int(k_min))
     eff_k_max = min([int(k_max), len(Xtr)] + [len(fold[2]) for fold in folds])
     if eff_k_max < eff_k_min:
-        raise ValueError(f"k range {k_min}..{k_max} is too large for this training set.")
+        raise ValueError(f"k range {k_min}..{k_max} is too large for this training set (max allowed k = {eff_k_max}).")
 
     is_binary = len(classes) == 2
     rows: list[dict[str, Any]] = []
@@ -245,13 +247,13 @@ def explain_knn_prediction(
     order = np.argsort(dist, kind="stable")[:k]
 
     cols = display_feature_cols if display_feature_cols else list(sweep.X_train_raw.columns[:4])
+    valid_cols = [col for col in cols if col in sweep.X_train_raw.columns]
     table_data: dict[str, Any] = {
         "Distance": np.round(dist[order], 4),
         "Class": sweep.y_train[order],
     }
-    for col in cols:
-        if col in sweep.X_train_raw.columns:
-            table_data[col] = sweep.X_train_raw[col].iloc[order].values
+    for col in valid_cols:
+        table_data[col] = sweep.X_train_raw[col].iloc[order].values
 
     neighbors_df = pd.DataFrame(table_data, index=range(1, k + 1))
     neighbors_df.index.name = "Rank"
@@ -266,5 +268,5 @@ def explain_knn_prediction(
         "predicted_class": pred_hw,
         "neighbors_df": neighbors_df,
         "vote_counts": vote_counts,
-        "sample_features": sweep.X_test_raw.iloc[test_pos][cols].to_dict(),
+        "sample_features": sweep.X_test_raw.iloc[test_pos][valid_cols].to_dict(),
     }

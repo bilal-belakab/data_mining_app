@@ -39,6 +39,9 @@ def suggest_best_ccp_alpha(
     X_train: pd.DataFrame,
     y_train: np.ndarray,
     criterion: str = "gini",
+    max_depth: Optional[int] = None,
+    min_samples_split: int = 2,
+    min_samples_leaf: int = 1,
     random_state: int = 42,
     n_splits: int = 5,
     config: Optional[PreprocessingConfig] = None,
@@ -46,7 +49,7 @@ def suggest_best_ccp_alpha(
     """Use 5-fold Stratified CV on training data to select optimal ccp_alpha (TP7 Cell 10)."""
     config = config or PreprocessingConfig(drop_near_constant=False)
     if int(np.unique(y_train, return_counts=True)[1].min()) < 2:
-        return 0.0, None
+        return None, None
 
     folds = []
     for tr, va in cv_folds(y_train, random_state, n_splits):
@@ -54,12 +57,19 @@ def suggest_best_ccp_alpha(
         folds.append(prep.transform(X_train.iloc[tr], y_train[tr]) + prep.transform(X_train.iloc[va], y_train[va]))
     X_train, y_train = TrainOnlyPreprocessor(config).fit(X_train).transform(X_train, y_train)
 
-    full_tree = DecisionTreeClassifier(criterion=criterion, random_state=random_state)
+    tree_kwargs = dict(
+        criterion=criterion,
+        max_depth=max_depth,
+        min_samples_split=int(min_samples_split),
+        min_samples_leaf=int(min_samples_leaf),
+        random_state=random_state,
+    )
+    full_tree = DecisionTreeClassifier(**tree_kwargs)
     full_tree.fit(X_train, y_train)
     path = full_tree.cost_complexity_pruning_path(X_train, y_train)
     candidate_alphas = path.ccp_alphas[:-1] if len(path.ccp_alphas) > 1 else path.ccp_alphas
     if len(candidate_alphas) == 0:
-        return 0.0, None
+        return None, None
 
     # Cap candidates to keep UI responsive on large trees
     if len(candidate_alphas) > 30:
@@ -68,7 +78,7 @@ def suggest_best_ccp_alpha(
 
     rows = []
     for alpha in candidate_alphas:
-        t = DecisionTreeClassifier(criterion=criterion, ccp_alpha=float(alpha), random_state=random_state)
+        t = DecisionTreeClassifier(ccp_alpha=float(alpha), **tree_kwargs)
         scores = np.array([t.fit(a, ya).score(b, yb) for a, ya, b, yb in folds])
         t.fit(X_train, y_train)
         rows.append(
@@ -110,7 +120,14 @@ def run_cart(
     effective_alpha = float(ccp_alpha)
     if use_cv_pruning:
         selected_alpha, cv_df = suggest_best_ccp_alpha(
-            X_train, y_train, criterion=criterion, random_state=random_state, config=config
+            X_train,
+            y_train,
+            criterion=criterion,
+            max_depth=max_depth,
+            min_samples_split=min_samples_split,
+            min_samples_leaf=min_samples_leaf,
+            random_state=random_state,
+            config=config,
         )
         if selected_alpha is not None:
             effective_alpha = selected_alpha

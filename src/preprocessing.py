@@ -130,9 +130,15 @@ class TrainOnlyPreprocessor:
             stat = train[col].mean() if cfg.numeric_imputation == "mean" else train[col].median()
             self.fill_[col] = float(stat) if pd.notna(stat) else 0.0
         self.categories_: dict[str, list[Any]] = {}
+        kept_cat_cols: list[str] = []
         for col in self.cat_cols_:
-            self.fill_[col] = train[col].mode().iloc[0]
+            mode_vals = train[col].dropna().mode()
+            if mode_vals.empty:
+                continue
+            self.fill_[col] = mode_vals.iloc[0]
             self.categories_[col] = sorted(train[col].dropna().unique().tolist())
+            kept_cat_cols.append(col)
+        self.cat_cols_ = kept_cat_cols
 
         encoded = self._encode(self._impute_and_log(train))
         self.columns_ = list(encoded.columns)
