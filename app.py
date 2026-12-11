@@ -379,22 +379,49 @@ with st.sidebar:
         help="Upload any tabular dataset. No built-in datasets or hard-coded column rules are used.",
     )
 
-    with st.expander("File Parsing Options", expanded=False):
-        sep_choice = st.selectbox(
-            "CSV separator",
-            options=["auto", ",", ";", "\\t", "|"],
-            index=0,
-            help="Auto-detect delimiter or pick one manually if columns fail to split.",
-        )
-        effective_sep = "\t" if sep_choice == "\\t" else sep_choice
-        has_header = st.checkbox("File has header row", value=True, help="Uncheck if row 1 is data.")
-        decimal_sep = st.selectbox("Decimal separator", options=[".", ","], index=0)
-        missing_tokens_str = st.text_input(
-            "Missing value tokens (comma-separated)",
-            value="?, , NA, N/A, null",
-            help="Tokens converted to NaN after decoding byte strings.",
-        )
-        missing_tokens = _parse_missing_tokens(missing_tokens_str)
+    # Parsing options are shown only when they mean something for the uploaded file type.
+    #   CSV / TXT / DATA : separator, header row, decimal separator, missing tokens
+    #   XLSX / XLS       : header row, missing tokens (Excel stores numbers natively)
+    #   ARFF             : missing tokens only (header and types are declared inside the file)
+    file_ext = uploaded_file.name.lower().rsplit(".", 1)[-1] if uploaded_file is not None else ""
+    is_csv_like = file_ext in {"csv", "txt", "data"}
+    is_excel = file_ext in {"xlsx", "xls"}
+    is_arff = file_ext == "arff"
+
+    # Defaults used whenever an option is not shown (identical to the widgets' defaults).
+    effective_sep = "auto"
+    has_header = True
+    decimal_sep = "."
+    missing_tokens_str = "?, , NA, N/A, null"
+
+    if uploaded_file is not None:
+        with st.expander("File Parsing Options", expanded=False):
+            if is_arff:
+                st.caption("ARFF files declare their own structure, so only missing-value tokens apply.")
+            elif is_excel:
+                st.caption("Excel files store numbers natively (the first sheet is read).")
+
+            if is_csv_like:
+                sep_choice = st.selectbox(
+                    "CSV separator",
+                    options=["auto", ",", ";", "\\t", "|"],
+                    index=0,
+                    help="Auto-detect delimiter or pick one manually if columns fail to split.",
+                )
+                effective_sep = "\t" if sep_choice == "\\t" else sep_choice
+
+            if is_csv_like or is_excel:
+                has_header = st.checkbox("File has header row", value=True, help="Uncheck if row 1 is data.")
+
+            if is_csv_like:
+                decimal_sep = st.selectbox("Decimal separator", options=[".", ","], index=0)
+
+            missing_tokens_str = st.text_input(
+                "Missing value tokens (comma-separated)",
+                value="?, , NA, N/A, null",
+                help="Tokens converted to NaN after decoding byte strings.",
+            )
+    missing_tokens = _parse_missing_tokens(missing_tokens_str)
 
 if uploaded_file is None:
     st.session_state["last_dataset_key"] = None
@@ -894,11 +921,7 @@ with tab_clustering:
     # --- ALGORITHMS SUB-TAB ---
     with sub_cluster_algos:
         st.subheader(f"Unsupervised Clustering (Target K = {k_curr})")
-        st.info(
-            "Labels are **never** used to fit any clustering algorithm. "
-            "Following TP3, DBSCAN noise points (`-1`) are excluded from Inertia and Silhouette, "
-            "but counted as their own group in ARI and V-measure."
-        )
+
 
         top_c1, top_c2, top_c3 = st.columns([2, 1, 2])
         pca_dim_label = top_c1.radio("Scatter projection", options=["2D PCA", "3D PCA"], horizontal=True)
