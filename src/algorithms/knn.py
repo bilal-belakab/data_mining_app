@@ -10,11 +10,12 @@ from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
 from src.metrics import compute_classification_metrics
+from src.preprocessing import PreprocessingConfig, TrainOnlyPreprocessor
 
 
 @dataclass
@@ -103,6 +104,24 @@ def prepare_supervised_split(
     return X_train, X_test, y_train.to_numpy(), y_test.to_numpy(), classes
 
 
+def cv_folds(y_train: np.ndarray, random_state: int, n_splits: int = 5) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Cross-validation folds inside the training set (stratified when class sizes allow it)."""
+    smallest = int(np.unique(y_train, return_counts=True)[1].min())
+    if smallest >= 2:
+        splitter = StratifiedKFold(min(n_splits, smallest), shuffle=True, random_state=int(random_state))
+    else:
+        splitter = KFold(min(n_splits, len(y_train)), shuffle=True, random_state=int(random_state))
+    return list(splitter.split(np.zeros(len(y_train)), y_train))
+
+
+def _make_scaler(scaler_type: str, X: np.ndarray):
+    if scaler_type == "minmax":
+        return MinMaxScaler().fit(X).transform
+    if scaler_type == "standard":
+        return StandardScaler().fit(X).transform
+    return lambda values: values
+
+
 def run_knn_sweep(
     X_df: pd.DataFrame,
     y: pd.Series,
@@ -112,28 +131,32 @@ def run_knn_sweep(
     random_state: int = 42,
     scaler_type: str = "minmax",
     positive_class: Optional[Any] = None,
+    config: Optional[PreprocessingConfig] = None,
 ) -> KNNSweepResult:
-    """Run stratified split, train-only scaling, and evaluate KNN for k = k_min..k_max."""
+    """Split first, fit preprocessing on training rows only, and choose k by CV on the training set."""
     X_train, X_test, y_train, y_test, classes = prepare_supervised_split(
         X_df, y, test_size=test_size, random_state=random_state
     )
 
-    if scaler_type == "minmax":
-        scaler = MinMaxScaler().fit(X_train.to_numpy(dtype=float))
-        Xtr = scaler.transform(X_train.to_numpy(dtype=float))
-        Xte = scaler.transform(X_test.to_numpy(dtype=float))
-    elif scaler_type == "standard":
-        scaler = StandardScaler().fit(X_train.to_numpy(dtype=float))
-        Xtr = scaler.transform(X_train.to_numpy(dtype=float))
-        Xte = scaler.transform(X_test.to_numpy(dtype=float))
-    else:
-        Xtr = X_train.to_numpy(dtype=float)
-        Xte = X_test.to_numpy(dtype=float)
+    config = config or PreprocessingConfig(drop_near_constant=False)
+
+    def prepare(train_X, train_y, other_X, other_y):
+        prep = TrainOnlyPreprocessor(config).fit(train_X)
+        a, ya = prep.transform(train_X, train_y)
+        b, yb = prep.transform(other_X, other_y)
+        scale = _make_scaler(scaler_type, a.to_numpy(dtype=float))
+        return a, b, scale(a.to_numpy(dtype=float)), scale(b.to_numpy(dtype=float)), ya, yb
+
+    folds = [
+        prepare(X_train.iloc[tr], y_train[tr], X_train.iloc[va], y_train[va])
+        for tr, va in cv_folds(y_train, random_state)
+    ]
+    X_train, X_test, Xtr, Xte, y_train, y_test = prepare(X_train, y_train, X_test, y_test)
 
     eff_k_min = max(1, int(k_min))
-    eff_k_max = min(int(k_max), len(Xtr))
+    eff_k_max = min([int(k_max), len(Xtr)] + [len(fold[2]) for fold in folds])
     if eff_k_max < eff_k_min:
-        raise ValueError(f"k_max ({k_max}) must be >= k_min ({k_min}) and <= training set size ({len(Xtr)}).")
+        raise ValueError(f"k range {k_min}..{k_max} is too large for this training set.")
 
     is_binary = len(classes) == 2
     rows: list[dict[str, Any]] = []
@@ -171,12 +194,20 @@ def run_knn_sweep(
                 "F-measure": m["F-measure"],
             }
         )
+        cv_scores = []
+        for _, _, fold_tr, fold_va, fold_ytr, fold_yva in folds:
+            fold_model = KNeighborsClassifier(n_neighbors=k).fit(fold_tr, fold_ytr)
+            fm = compute_classification_metrics(
+                fold_yva, fold_model.predict(fold_va), classes=classes, positive_class=positive_class
+            )
+            cv_scores.append((fm["Accuracy"], fm["Precision"], fm["F-measure"]))
+        row["CV Accuracy"], row["CV Precision"], row["CV F-measure"] = np.mean(cv_scores, axis=0)
         rows.append(row)
 
     results_df = pd.DataFrame(rows).set_index("k")
-    best_k_prec = int(results_df["Precision"].idxmax())
-    best_k_acc = int(results_df["Accuracy"].idxmax())
-    best_k_f1 = int(results_df["F-measure"].idxmax())
+    best_k_prec = int(results_df["CV Precision"].idxmax())
+    best_k_acc = int(results_df["CV Accuracy"].idxmax())
+    best_k_f1 = int(results_df["CV F-measure"].idxmax())
 
     return KNNSweepResult(
         results_df=results_df,

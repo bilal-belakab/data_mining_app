@@ -12,6 +12,9 @@ from typing import Any, Optional
 import numpy as np
 from sklearn.cluster import KMeans
 
+# Methods that build all pairwise distances need memory proportional to rows squared
+MAX_PAIRWISE_ROWS = 10_000
+
 
 @dataclass
 class ClusteringResult:

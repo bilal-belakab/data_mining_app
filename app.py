@@ -206,6 +206,7 @@ def _compute_pipeline_signature(
         "types": column_types,
         "label": label_col,
         "config": repr(config),
+        "dataset": st.session_state.get("last_dataset_key"),
     }
     return hashlib.md5(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -236,6 +237,8 @@ def _clear_downstream_results() -> None:
     st.session_state["cart_result"] = None
     st.session_state["export_figures_plotly"] = {}
     st.session_state["export_figures_mpl"] = {}
+    st.session_state.pop("db_manual_eps_slider", None)
+    st.session_state.pop("db_manual_mp_slider", None)
 
 
 def _apply_global_k(new_k: int, max_k: int) -> None:
@@ -243,6 +246,14 @@ def _apply_global_k(new_k: int, max_k: int) -> None:
     clamped = max(2, min(int(max_k), int(new_k)))
     st.session_state["global_k"] = clamped
     st.session_state["global_k_input"] = clamped
+
+
+def _k_label(results: dict[str, ClusteringResult], k_global: int) -> str:
+    """The K shown in summaries must match the K actually used by each run."""
+    used = {res.params["k"] for res in results.values() if "k" in res.params}
+    if used - {k_global}:
+        return "set per algorithm, see parameters"
+    return str(k_global)
 
 
 def _render_single_clustering_block(
@@ -355,6 +366,7 @@ with st.sidebar:
         missing_tokens = _parse_missing_tokens(missing_tokens_str)
 
 if uploaded_file is None:
+    st.session_state["last_dataset_key"] = None
     st.info(
         "Upload a `.csv`, `.arff`, or `.xlsx` dataset in the sidebar to begin.\n\n"
         "All preprocessing steps, clustering comparisons, and supervised classifiers adapt dynamically to your data."
@@ -379,7 +391,7 @@ for warn in loaded.warnings:
     st.sidebar.warning(warn)
 
 df_raw = loaded.df
-dataset_key = f"{uploaded_file.name}:{len(raw_bytes)}:{effective_sep}:{has_header}:{decimal_sep}:{missing_tokens_str}"
+dataset_key = f"{uploaded_file.name}:{hashlib.sha256(raw_bytes).hexdigest()}:{effective_sep}:{has_header}:{decimal_sep}:{missing_tokens_str}"
 
 if st.session_state["last_dataset_key"] != dataset_key:
     st.session_state["last_dataset_key"] = dataset_key
@@ -399,17 +411,15 @@ if st.session_state["last_dataset_key"] != dataset_key:
 with st.sidebar:
     st.header("2. Columns & Roles")
     label_options = ["(None — Unsupervised only)"] + list(df_raw.columns)
-    current_label = st.session_state.get("label_col", "(None — Unsupervised only)")
-    if current_label not in label_options:
-        current_label = "(None — Unsupervised only)"
+    if st.session_state.get("label_col") not in label_options:
+        st.session_state["label_col"] = label_options[0]
 
     chosen_label_opt = st.selectbox(
         "Target / label column (optional)",
         options=label_options,
-        index=label_options.index(current_label),
-        help="Never used to fit clustering algorithms. Used only for ARI, V-measure, and Supervised Tab.",
+        key="label_col",
+        help="Never used to fit clustering algorithms. Used for ARI, V-measure, the Supervised Tab, and duplicate detection.",
     )
-    st.session_state["label_col"] = chosen_label_opt
     label_col: Optional[str] = None if chosen_label_opt == "(None — Unsupervised only)" else chosen_label_opt
 
     suggested_ids = st.session_state.get("suggested_ids", [])
@@ -440,18 +450,16 @@ with st.sidebar:
             c for c in candidate_features if col_types.get(c) != "ignore"
         ]
 
-    default_feats = [
-        c
-        for c in st.session_state.get("selected_features", candidate_features)
-        if c in candidate_features and col_types.get(c) != "ignore"
+    feature_options = [c for c in candidate_features if col_types.get(c) != "ignore"]
+    st.session_state["selected_features"] = [
+        c for c in st.session_state.get("selected_features", feature_options) if c in feature_options
     ]
     selected_features = st.multiselect(
         "Feature columns",
-        options=[c for c in candidate_features if col_types.get(c) != "ignore"],
-        default=default_feats,
+        options=feature_options,
+        key="selected_features",
         help="Only selected, non-ignored features enter preprocessing.",
     )
-    st.session_state["selected_features"] = selected_features
 
     st.header("3. Generic Preprocessing")
     drop_duplicates = st.checkbox(
@@ -721,6 +729,8 @@ if prep_data is None:
 X_scaled = prep_data.X_scaled
 X_df = prep_data.X_df
 y_true = prep_data.y
+X_sup = prep_data.X_supervised
+y_sup = prep_data.y_supervised
 n_samples, n_features = X_scaled.shape
 k_curr = min(int(st.session_state["global_k"]), max(2, n_samples - 1))
 if st.session_state.get("last_synced_k_curr") != k_curr:
@@ -728,6 +738,9 @@ if st.session_state.get("last_synced_k_curr") != k_curr:
     for _k_key in ("km_k", "md_k", "ag_k", "dn_k"):
         st.session_state[_k_key] = max(1, min(n_samples, k_curr))
     st.session_state["db_tk"] = max(1, min(20, k_curr))
+    st.session_state["clustering_results"] = {}
+    st.session_state["clustering_evaluations"] = {}
+    st.session_state["dbscan_search"] = None
 
 # ===========================================================================
 # TAB 2: CHOOSE K
@@ -857,10 +870,8 @@ with tab_cluster:
                             )
                             st.session_state["dbscan_search"] = db_search
                             if db_search.best_eps is not None and db_search.best_min_pts is not None:
-                                st.session_state["db_manual_eps"] = float(db_search.best_eps)
-                                st.session_state["db_manual_mp"] = int(db_search.best_min_pts)
-                                st.session_state.pop("db_manual_eps_slider", None)
-                                st.session_state.pop("db_manual_mp_slider", None)
+                                st.session_state["db_manual_eps_slider"] = float(db_search.best_eps)
+                                st.session_state["db_manual_mp_slider"] = int(db_search.best_min_pts)
                                 res = run_dbscan(X_scaled, eps=db_search.best_eps, min_samples=db_search.best_min_pts)
                             else:
                                 dist_k, mp_ref = compute_k_distance(X_scaled)
@@ -1034,14 +1045,8 @@ with tab_cluster:
                     )
                 st.session_state["dbscan_search"] = search_res
                 if search_res.best_eps is not None and search_res.best_min_pts is not None:
-                    eps_max_bound = max(0.5, round(max_dist * 1.2, 2))
-                    mp_max_bound = max(20, min(60, n_samples - 1))
-                    clamped_eps = min(max(0.01, float(search_res.best_eps)), eps_max_bound)
-                    clamped_mp = min(max(2, int(search_res.best_min_pts)), mp_max_bound)
-                    st.session_state["db_manual_eps"] = clamped_eps
-                    st.session_state["db_manual_mp"] = clamped_mp
-                    st.session_state["db_manual_eps_slider"] = clamped_eps
-                    st.session_state["db_manual_mp_slider"] = clamped_mp
+                    st.session_state["db_manual_eps_slider"] = float(search_res.best_eps)
+                    st.session_state["db_manual_mp_slider"] = int(search_res.best_min_pts)
                     res = run_dbscan(X_scaled, eps=search_res.best_eps, min_samples=search_res.best_min_pts)
                     st.session_state["clustering_results"]["DBSCAN"] = res
                     st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
@@ -1057,12 +1062,19 @@ with tab_cluster:
 
             st.markdown("##### Manual Controls & k-Distance Graph")
             dm1, dm2 = st.columns(2)
+            eps_max = max(0.5, round(max_dist * 1.2, 2))
+            mp_max = max(20, min(60, n_samples - 1))
+            st.session_state["db_manual_eps_slider"] = min(
+                max(0.01, float(st.session_state.get("db_manual_eps_slider", default_eps))), eps_max
+            )
+            st.session_state["db_manual_mp_slider"] = min(
+                max(2, int(st.session_state.get("db_manual_mp_slider", min_pts_ref))), mp_max
+            )
             eps_val = float(
                 dm1.slider(
                     "EPS (neighborhood radius)",
                     min_value=0.01,
-                    max_value=max(0.5, round(max_dist * 1.2, 2)),
-                    value=min(max(0.01, float(st.session_state.get("db_manual_eps", default_eps))), max(0.5, round(max_dist * 1.2, 2))),
+                    max_value=eps_max,
                     step=max(0.01, round(max_dist / 100.0, 3)),
                     key="db_manual_eps_slider",
                 )
@@ -1071,8 +1083,7 @@ with tab_cluster:
                 dm2.slider(
                     "MinPts (min_samples)",
                     min_value=2,
-                    max_value=max(20, min(60, n_samples - 1)),
-                    value=min(int(st.session_state.get("db_manual_mp", min_pts_ref)), max(20, min(60, n_samples - 1))),
+                    max_value=mp_max,
                     step=1,
                     key="db_manual_mp_slider",
                 )
@@ -1173,7 +1184,7 @@ with tab_compare:
         st.session_state["export_figures_plotly"]["Comparison_Cluster_Sizes"] = fig_sizes_comp
 
         st.markdown("#### Automated Summary")
-        st.success(generate_comparison_summary_text(metrics_df, has_label=y_true is not None, k=k_curr))
+        st.success(generate_comparison_summary_text(metrics_df, has_label=y_true is not None, k=_k_label(results_map, k_curr)))
 
 # ===========================================================================
 # TAB 5: CLASSIFICATION (KNN & CART)
@@ -1186,11 +1197,14 @@ with tab_supervised:
             "Select a label column under **2. Columns & Roles** in the sidebar to enable KNN and CART."
         )
     else:
-        valid_classes = sorted(y_true.dropna().astype(str).unique().tolist())
+        valid_classes = sorted(y_sup.dropna().astype(str).unique().tolist())
         if len(valid_classes) < 2:
             st.error("The selected label column has fewer than 2 distinct classes.")
         else:
             is_binary = len(valid_classes) == 2
+            st.caption(
+                "Imputation, outlier handling, encoding, column filtering and scaling are learned from the training split only."
+            )
             pos_class: Optional[str] = None
             if is_binary:
                 pos_class = st.selectbox(
@@ -1218,8 +1232,9 @@ with tab_supervised:
                 if st.button("Run KNN Sweep", type="primary"):
                     try:
                         sweep = run_knn_sweep(
-                            X_df=X_df,
-                            y=y_true,
+                            X_df=X_sup,
+                            y=y_sup,
+                            config=prep_config,
                             k_min=knn_k_min,
                             k_max=knn_k_max,
                             test_size=knn_test_size,
@@ -1243,6 +1258,10 @@ with tab_supervised:
                     km3.metric("Best k (F-measure)", f"k = {best_k_f}", delta=f"{sweep_res.results_df.loc[best_k_f, 'F-measure']:.3f}")
                     km4.metric("Hand-written == sklearn", "Yes" if sweep_res.handwritten_matches_sklearn else "Differs on ties")
 
+                    st.caption(
+                        "Best k is chosen by cross-validation on the training set; the scores above are on the test set."
+                    )
+
                     p1, p2 = st.columns(2)
                     with p1:
                         fig_kp = knn_precision_figure(sweep_res.results_df, best_k_p)
@@ -1255,7 +1274,7 @@ with tab_supervised:
 
                     st.markdown(f"#### Metrics Table (`{sweep_res.averaging}`)")
                     styled_knn = sweep_res.results_df.round(4).style.highlight_max(
-                        subset=["Precision"], color="#dcfce7"
+                        subset=["CV Precision"], color="#dcfce7"
                     )
                     st.dataframe(styled_knn, width="stretch")
 
@@ -1328,8 +1347,9 @@ with tab_supervised:
                 if st.button("Train & Evaluate CART", type="primary"):
                     try:
                         cart_res = run_cart(
-                            X_df=X_df,
-                            y=y_true,
+                            X_df=X_sup,
+                            y=y_sup,
+                            config=prep_config,
                             criterion=cart_criterion,
                             max_depth=cart_max_depth,
                             min_samples_split=cart_min_split,
@@ -1458,7 +1478,7 @@ with tab_export:
     md_report = build_markdown_run_report(
         dataset_name=uploaded_file.name,
         summary=prep_data.summary,
-        k=k_curr,
+        k=_k_label(exp_res_map, k_curr),
         clustering_df=clustering_df_exp,
         params_df=params_df_exp,
         knn_best_row=knn_best_dict,
@@ -1497,14 +1517,10 @@ with tab_export:
                 mime="text/html",
                 key=f"dl_html_{name}",
             )
-            try:
-                png_bytes = pfig.to_image(format="png", width=1100, height=620)
-                c_png.download_button(
-                    f"Download {name} (.png)",
-                    data=png_bytes,
-                    file_name=f"{name}.png",
-                    mime="image/png",
-                    key=f"dl_png_{name}",
-                )
-            except Exception:
-                c_png.caption(f"PNG export unavailable for {name} (HTML export is ready).")
+            c_png.download_button(
+                f"Download {name} (.png)",
+                data=lambda fig=pfig: fig.to_image(format="png", width=1100, height=620),
+                file_name=f"{name}.png",
+                mime="image/png",
+                key=f"dl_png_{name}",
+            )

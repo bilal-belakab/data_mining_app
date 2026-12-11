@@ -68,6 +68,111 @@ class PreprocessedData:
     kept_index: pd.Index
     summary: PreprocessingSummary
     scaler: Optional[Any] = None
+    # Row-level cleaning only (nothing learned from the data): input for KNN / CART
+    X_supervised: Optional[pd.DataFrame] = None
+    y_supervised: Optional[pd.Series] = None
+
+
+class TrainOnlyPreprocessor:
+    """Data-dependent preprocessing steps, learned from training rows only (no test leakage)."""
+
+    def __init__(self, config: PreprocessingConfig) -> None:
+        self.config = config
+
+    def _apply_outliers(self, X: pd.DataFrame) -> pd.DataFrame:
+        for col, (low, high) in self.bounds_.items():
+            values = X[col].astype(float)
+            if self.config.outlier_method == "clip_iqr":
+                X[col] = values.clip(lower=low, upper=high)
+            else:
+                X[col] = values.mask((values < low) | (values > high))
+        return X
+
+    def _encode(self, X: pd.DataFrame) -> pd.DataFrame:
+        parts = [X[self.num_cols_].astype(float)]
+        for col in self.cat_cols_:
+            values = X[col].astype(object)
+            categories = self.categories_[col]
+            if self.config.categorical_handling == "onehot":
+                # Drop the first category; categories unseen in training become all zeros
+                for cat in categories[1:]:
+                    parts.append((values == cat).astype(float).rename(f"{col}_{cat}"))
+            else:
+                codes = {cat: float(i) for i, cat in enumerate(categories)}
+                parts.append(values.map(codes).fillna(-1.0).astype(float).rename(col))
+        return pd.concat(parts, axis=1)
+
+    def fit(self, X: pd.DataFrame) -> "TrainOnlyPreprocessor":
+        cfg = self.config
+        missing = X.isna().mean()
+        cols = [c for c in X.columns if missing[c] <= cfg.missing_col_threshold and X[c].notna().any()]
+        self.num_cols_ = [c for c in cols if pd.api.types.is_numeric_dtype(X[c])]
+        self.cat_cols_ = [c for c in cols if c not in self.num_cols_]
+
+        self.bounds_: dict[str, tuple[float, float]] = {}
+        if cfg.outlier_method != "none":
+            for col in self.num_cols_:
+                valid = X[col].dropna().astype(float)
+                if cfg.outlier_method == "clip_iqr":
+                    q1, q3 = float(valid.quantile(0.25)), float(valid.quantile(0.75))
+                    self.bounds_[col] = (q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1))
+                elif float(valid.std(ddof=0)) > 0:
+                    mean, std = float(valid.mean()), float(valid.std(ddof=0))
+                    self.bounds_[col] = (mean - cfg.outlier_std_n * std, mean + cfg.outlier_std_n * std)
+
+        train = self._apply_outliers(X[cols].copy())
+        train = train[self._rows_to_keep(train)]
+        if train.empty:
+            raise ValueError("No training rows remain after dropping rows with missing values.")
+
+        self.fill_: dict[str, Any] = {}
+        for col in self.num_cols_:
+            stat = train[col].mean() if cfg.numeric_imputation == "mean" else train[col].median()
+            self.fill_[col] = float(stat) if pd.notna(stat) else 0.0
+        self.categories_: dict[str, list[Any]] = {}
+        for col in self.cat_cols_:
+            self.fill_[col] = train[col].mode().iloc[0]
+            self.categories_[col] = sorted(train[col].dropna().unique().tolist())
+
+        encoded = self._encode(self._impute_and_log(train))
+        self.columns_ = list(encoded.columns)
+        if cfg.drop_near_constant:
+            self.columns_ = [
+                c for c in self.columns_
+                if float(encoded[c].value_counts(normalize=True).iloc[0]) < cfg.near_constant_threshold
+            ]
+        if not self.columns_:
+            raise ValueError("No usable feature columns remain in the training data.")
+        return self
+
+    def _rows_to_keep(self, X: pd.DataFrame) -> np.ndarray:
+        keep = np.ones(len(X), dtype=bool)
+        if self.config.numeric_imputation == "drop_rows" and self.num_cols_:
+            keep &= X[self.num_cols_].notna().all(axis=1).to_numpy()
+        if self.config.categorical_imputation == "drop_rows" and self.cat_cols_:
+            keep &= X[self.cat_cols_].notna().all(axis=1).to_numpy()
+        return keep
+
+    def _impute_and_log(self, X: pd.DataFrame) -> pd.DataFrame:
+        X = X.copy()
+        for col, value in self.fill_.items():
+            X[col] = X[col].fillna(value)
+        for col in self.config.log1p_cols:
+            if col in self.num_cols_:
+                if float(X[col].min()) <= -1.0:
+                    raise ValueError(f"Cannot apply log1p to column '{col}' (values <= -1).")
+                X[col] = np.log1p(X[col])
+        return X
+
+    def transform(self, X: pd.DataFrame, y: np.ndarray) -> tuple[pd.DataFrame, np.ndarray]:
+        """Apply the learned steps; returns features and the matching labels."""
+        out = self._apply_outliers(X[self.num_cols_ + self.cat_cols_].copy())
+        keep = self._rows_to_keep(out)
+        out = out[keep]
+        if out.empty:
+            raise ValueError("No rows remain after dropping rows with missing values.")
+        encoded = self._encode(self._impute_and_log(out))
+        return encoded[self.columns_], np.asarray(y)[keep]
 
 
 def suggest_skewed_columns(
@@ -169,7 +274,9 @@ def run_preprocessing(
     # never use label to alter clustering features, so drop duplicates on active features (or X).
     if config.drop_duplicates:
         before_dup = len(X)
-        X = X.drop_duplicates()
+        # Rows with equal features but different labels are NOT duplicates
+        table = X if y_series is None else pd.concat([X, y_series.rename("__label__")], axis=1)
+        X = X.loc[~table.duplicated()]
         summary.duplicates_dropped = before_dup - len(X)
         if y_series is not None:
             y_series = y_series.loc[X.index]
@@ -185,6 +292,9 @@ def run_preprocessing(
             "No numeric features remain because categorical columns are set to 'Ignore'. "
             "Select numeric columns or switch categorical handling to One-hot / Ordinal encode."
         )
+
+    X_supervised = X.reset_index(drop=True)
+    y_supervised = None if y_series is None else y_series.reset_index(drop=True)
 
     # 5. Drop columns exceeding missing-value threshold
     missing_rates = X.isna().mean()
@@ -349,4 +459,6 @@ def run_preprocessing(
         kept_index=kept_index,
         summary=summary,
         scaler=scaler,
+        X_supervised=X_supervised,
+        y_supervised=y_supervised,
     )

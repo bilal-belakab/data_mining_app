@@ -12,7 +12,7 @@ import numpy as np
 from scipy.cluster.hierarchy import linkage
 from sklearn.cluster import AgglomerativeClustering, BisectingKMeans
 
-from src.algorithms.kmeans import ClusteringResult
+from src.algorithms.kmeans import MAX_PAIRWISE_ROWS, ClusteringResult
 
 
 def run_agnes(
@@ -28,6 +28,11 @@ def run_agnes(
     valid_linkages = ("ward", "complete", "average", "single")
     if linkage_method not in valid_linkages:
         raise ValueError(f"Invalid linkage '{linkage_method}'. Choose from {valid_linkages}.")
+
+    if n_samples > MAX_PAIRWISE_ROWS:
+        raise ValueError(
+            f"AGNES is limited to {MAX_PAIRWISE_ROWS:,} rows (this data has {n_samples:,}) to avoid running out of memory."
+        )
 
     t0 = time.perf_counter()
     model = AgglomerativeClustering(n_clusters=int(k), linkage=linkage_method)

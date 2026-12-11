@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
@@ -248,8 +249,18 @@ def load_uploaded_file(
     return loaded
 
 
+def _looks_like_id_name(name: str) -> bool:
+    """True for names such as id, ID, user_id, customerId, order_no, 'Unnamed: 0' (not 'paid' or 'fluid')."""
+    name = str(name).strip()
+    if name.lower() in {"id", "index", "idx", "unnamed: 0"}:
+        return True
+    if re.search(r"[_\- .](id|no|number)$", name, flags=re.IGNORECASE):
+        return True
+    return bool(re.search(r"[a-z](Id|ID)$", name))
+
+
 def suggest_id_columns(df: pd.DataFrame) -> list[str]:
-    """Suggest columns that look like unique row identifiers (one unique value per row)."""
+    """Suggest row identifiers: all values distinct AND (ID-like name, or free text)."""
     n_rows = len(df)
     if n_rows <= 1:
         return []
@@ -257,13 +268,8 @@ def suggest_id_columns(df: pd.DataFrame) -> list[str]:
     suggested: list[str] = []
     for col in df.columns:
         series = df[col]
-        # Every row has a distinct non-null value
         if series.notna().all() and series.nunique(dropna=False) == n_rows:
-            # Avoid flagging continuous floating-point measurements as IDs unless named like an ID
-            is_float = pd.api.types.is_float_dtype(series)
-            col_lower = str(col).lower()
-            looks_like_id_name = col_lower in {"id", "index", "idx"} or col_lower.endswith(("_id", "id", "_no", "number"))
-            if not is_float or looks_like_id_name:
+            if _looks_like_id_name(col) or not is_numeric_dtype(series):
                 suggested.append(col)
     return suggested
 

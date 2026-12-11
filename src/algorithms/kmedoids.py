@@ -12,7 +12,7 @@ from typing import Optional
 import numpy as np
 from sklearn.metrics import pairwise_distances
 
-from src.algorithms.kmeans import ClusteringResult
+from src.algorithms.kmeans import MAX_PAIRWISE_ROWS, ClusteringResult
 
 try:
     from sklearn_extra.cluster import KMedoids as _SklearnExtraKMedoids
@@ -127,6 +127,11 @@ def run_kmedoids(
     if k < 1 or k > n_samples:
         raise ValueError(f"Number of clusters K={k} must be between 1 and {n_samples} (sample count).")
 
+    if n_samples > MAX_PAIRWISE_ROWS:
+        raise ValueError(
+            f"K-Medoids is limited to {MAX_PAIRWISE_ROWS:,} rows (this data has {n_samples:,}) to avoid running out of memory."
+        )
+
     t0 = time.perf_counter()
     backend_used = "numpy-pam"
     medoid_indices: Optional[np.ndarray] = None
@@ -154,7 +159,13 @@ def run_kmedoids(
         try:
             D = pairwise_distances(X_scaled)
             if hasattr(_kmedoids_pkg, "fasterpam"):
-                res = _kmedoids_pkg.fasterpam(D, int(k), random_state=int(random_state))
+                rng = np.random.RandomState(int(random_state))
+                if init == "k-medoids++":
+                    start = _kmedoids_plusplus_init(D, int(k), rng)
+                else:
+                    start = rng.choice(n_samples, size=int(k), replace=False)
+                res = _kmedoids_pkg.fasterpam(D, start, random_state=int(random_state))
+                method = "fasterpam"
                 labels = np.asarray(res.labels, dtype=int)
                 medoid_indices = np.asarray(res.medoids, dtype=int)
                 n_iter = int(getattr(res, "n_iter", 0))

@@ -10,11 +10,11 @@ from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.tree import DecisionTreeClassifier, export_text
 
-from src.algorithms.knn import prepare_supervised_split
+from src.algorithms.knn import cv_folds, prepare_supervised_split
 from src.metrics import compute_classification_metrics
+from src.preprocessing import PreprocessingConfig, TrainOnlyPreprocessor
 
 
 @dataclass
@@ -41,12 +41,18 @@ def suggest_best_ccp_alpha(
     criterion: str = "gini",
     random_state: int = 42,
     n_splits: int = 5,
+    config: Optional[PreprocessingConfig] = None,
 ) -> tuple[Optional[float], Optional[pd.DataFrame]]:
     """Use 5-fold Stratified CV on training data to select optimal ccp_alpha (TP7 Cell 10)."""
-    _, counts = np.unique(y_train, return_counts=True)
-    effective_splits = min(n_splits, int(counts.min()))
-    if effective_splits < 2:
+    config = config or PreprocessingConfig(drop_near_constant=False)
+    if int(np.unique(y_train, return_counts=True)[1].min()) < 2:
         return 0.0, None
+
+    folds = []
+    for tr, va in cv_folds(y_train, random_state, n_splits):
+        prep = TrainOnlyPreprocessor(config).fit(X_train.iloc[tr])
+        folds.append(prep.transform(X_train.iloc[tr], y_train[tr]) + prep.transform(X_train.iloc[va], y_train[va]))
+    X_train, y_train = TrainOnlyPreprocessor(config).fit(X_train).transform(X_train, y_train)
 
     full_tree = DecisionTreeClassifier(criterion=criterion, random_state=random_state)
     full_tree.fit(X_train, y_train)
@@ -60,11 +66,10 @@ def suggest_best_ccp_alpha(
         idx = np.unique(np.linspace(0, len(candidate_alphas) - 1, 30, dtype=int))
         candidate_alphas = candidate_alphas[idx]
 
-    cv = StratifiedKFold(n_splits=effective_splits, shuffle=True, random_state=random_state)
     rows = []
     for alpha in candidate_alphas:
         t = DecisionTreeClassifier(criterion=criterion, ccp_alpha=float(alpha), random_state=random_state)
-        scores = cross_val_score(t, X_train, y_train, cv=cv, scoring="accuracy")
+        scores = np.array([t.fit(a, ya).score(b, yb) for a, ya, b, yb in folds])
         t.fit(X_train, y_train)
         rows.append(
             {
@@ -93,6 +98,7 @@ def run_cart(
     test_size: float = 0.20,
     random_state: int = 42,
     positive_class: Optional[Any] = None,
+    config: Optional[PreprocessingConfig] = None,
 ) -> CARTResult:
     """Train and evaluate CART DecisionTreeClassifier with optional pruning comparison."""
     X_train, X_test, y_train, y_test, classes = prepare_supervised_split(
@@ -104,10 +110,14 @@ def run_cart(
     effective_alpha = float(ccp_alpha)
     if use_cv_pruning:
         selected_alpha, cv_df = suggest_best_ccp_alpha(
-            X_train, y_train, criterion=criterion, random_state=random_state
+            X_train, y_train, criterion=criterion, random_state=random_state, config=config
         )
         if selected_alpha is not None:
             effective_alpha = selected_alpha
+
+    prep = TrainOnlyPreprocessor(config or PreprocessingConfig(drop_near_constant=False)).fit(X_train)
+    X_train, y_train = prep.transform(X_train, y_train)
+    X_test, y_test = prep.transform(X_test, y_test)
 
     model = DecisionTreeClassifier(
         criterion=criterion,
@@ -121,7 +131,7 @@ def run_cart(
     y_pred = model.predict(X_test)
     metrics = compute_classification_metrics(y_test, y_pred, classes=classes, positive_class=positive_class)
 
-    feature_names = list(X_df.columns)
+    feature_names = list(X_train.columns)
     rules = export_text(model, feature_names=feature_names)
     imp_df = (
         pd.DataFrame({"Feature": feature_names, "Importance": model.feature_importances_})
