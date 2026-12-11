@@ -238,6 +238,13 @@ def _clear_downstream_results() -> None:
     st.session_state["export_figures_mpl"] = {}
 
 
+def _apply_global_k(new_k: int, max_k: int) -> None:
+    """Update both global_k and the sidebar global_k_input widget state safely."""
+    clamped = max(2, min(int(max_k), int(new_k)))
+    st.session_state["global_k"] = clamped
+    st.session_state["global_k_input"] = clamped
+
+
 def _render_single_clustering_block(
     algo_name: str,
     result: ClusteringResult,
@@ -559,11 +566,16 @@ with st.sidebar:
     scaling = scaling_map[scaling_label]
 
     st.header("4. Global Clustering Settings")
+    max_global_k = max(2, min(30, len(df_raw) - 1))
+    st.session_state["global_k"] = max(2, min(max_global_k, int(st.session_state["global_k"])))
+    if "global_k_input" not in st.session_state:
+        st.session_state["global_k_input"] = int(st.session_state["global_k"])
+    else:
+        st.session_state["global_k_input"] = max(2, min(max_global_k, int(st.session_state["global_k_input"])))
     global_k = st.number_input(
         "Number of clusters (K)",
         min_value=2,
-        max_value=max(2, min(30, len(df_raw) - 1)),
-        value=int(st.session_state["global_k"]),
+        max_value=max_global_k,
         step=1,
         key="global_k_input",
         help="Shared K used across K-Means, K-Medoids, AGNES, DIANA, and DBSCAN target search.",
@@ -711,6 +723,11 @@ X_df = prep_data.X_df
 y_true = prep_data.y
 n_samples, n_features = X_scaled.shape
 k_curr = min(int(st.session_state["global_k"]), max(2, n_samples - 1))
+if st.session_state.get("last_synced_k_curr") != k_curr:
+    st.session_state["last_synced_k_curr"] = k_curr
+    for _k_key in ("km_k", "md_k", "ag_k", "dn_k"):
+        st.session_state[_k_key] = max(1, min(n_samples, k_curr))
+    st.session_state["db_tk"] = max(1, min(20, k_curr))
 
 # ===========================================================================
 # TAB 2: CHOOSE K
@@ -743,12 +760,19 @@ with tab_k:
         m3.metric("Current Global K", str(st.session_state["global_k"]))
 
         b1, b2, _ = st.columns([2, 2, 1])
-        if k_res.elbow_k and b1.button(f"Use Elbow K = {k_res.elbow_k} for all algorithms", type="primary"):
-            st.session_state["global_k"] = int(k_res.elbow_k)
-            st.rerun()
-        if k_res.silhouette_k and b2.button(f"Use Silhouette K = {k_res.silhouette_k} for all algorithms"):
-            st.session_state["global_k"] = int(k_res.silhouette_k)
-            st.rerun()
+        if k_res.elbow_k:
+            b1.button(
+                f"Use Elbow K = {k_res.elbow_k} for all algorithms",
+                type="primary",
+                on_click=_apply_global_k,
+                args=(int(k_res.elbow_k), max_global_k),
+            )
+        if k_res.silhouette_k:
+            b2.button(
+                f"Use Silhouette K = {k_res.silhouette_k} for all algorithms",
+                on_click=_apply_global_k,
+                args=(int(k_res.silhouette_k), max_global_k),
+            )
 
         fig_elbow = elbow_silhouette_figure(k_res)
         st.plotly_chart(fig_elbow, width="stretch")
@@ -833,6 +857,10 @@ with tab_cluster:
                             )
                             st.session_state["dbscan_search"] = db_search
                             if db_search.best_eps is not None and db_search.best_min_pts is not None:
+                                st.session_state["db_manual_eps"] = float(db_search.best_eps)
+                                st.session_state["db_manual_mp"] = int(db_search.best_min_pts)
+                                st.session_state.pop("db_manual_eps_slider", None)
+                                st.session_state.pop("db_manual_mp_slider", None)
                                 res = run_dbscan(X_scaled, eps=db_search.best_eps, min_samples=db_search.best_min_pts)
                             else:
                                 dist_k, mp_ref = compute_k_distance(X_scaled)
@@ -854,7 +882,7 @@ with tab_cluster:
     if "K-Means" in selected_algos:
         with st.expander("1. K-Means", expanded=True):
             km1, km2, km3 = st.columns(3)
-            km_k = int(km1.number_input("K (K-Means)", min_value=1, max_value=n_samples, value=k_curr, key="km_k"))
+            km_k = int(km1.number_input("K (K-Means)", min_value=1, max_value=n_samples, key="km_k"))
             km_n_init = int(km2.number_input("n_init", min_value=1, max_value=50, value=10, key="km_n_init"))
             km_seed = int(km3.number_input("random_state", min_value=0, max_value=99999, value=int(random_state), key="km_seed"))
             if st.button("Run K-Means"):
@@ -881,7 +909,7 @@ with tab_cluster:
     if "K-Medoids" in selected_algos:
         with st.expander("2. K-Medoids", expanded=True):
             md1, md2, md3 = st.columns(3)
-            md_k = int(md1.number_input("K (K-Medoids)", min_value=1, max_value=n_samples, value=k_curr, key="md_k"))
+            md_k = int(md1.number_input("K (K-Medoids)", min_value=1, max_value=n_samples, key="md_k"))
             md_init = md2.selectbox("init", options=["k-medoids++", "random"], index=0, key="md_init")
             md_seed = int(md3.number_input("random_state (K-Medoids)", min_value=0, max_value=99999, value=int(random_state), key="md_seed"))
             if st.button("Run K-Medoids"):
@@ -912,7 +940,7 @@ with tab_cluster:
     if "AGNES" in selected_algos:
         with st.expander("3. AGNES (Agglomerative Hierarchical)", expanded=True):
             ag1, ag2, ag3 = st.columns(3)
-            ag_k = int(ag1.number_input("K (AGNES)", min_value=1, max_value=n_samples, value=k_curr, key="ag_k"))
+            ag_k = int(ag1.number_input("K (AGNES)", min_value=1, max_value=n_samples, key="ag_k"))
             ag_linkage = ag2.selectbox("Linkage", options=["ward", "complete", "average", "single"], index=0, key="ag_link")
             show_cut = ag3.checkbox("Show cut line for K on dendrogram", value=True, key="ag_cut")
             if st.button("Run AGNES"):
@@ -959,7 +987,7 @@ with tab_cluster:
     if "DIANA" in selected_algos:
         with st.expander("4. DIANA", expanded=True):
             dn1, dn2 = st.columns(2)
-            dn_k = int(dn1.number_input("K (DIANA)", min_value=1, max_value=n_samples, value=k_curr, key="dn_k"))
+            dn_k = int(dn1.number_input("K (DIANA)", min_value=1, max_value=n_samples, key="dn_k"))
             dn_seed = int(dn2.number_input("random_state (DIANA)", min_value=0, max_value=99999, value=int(random_state), key="dn_seed"))
             if st.button("Run DIANA"):
                 try:
@@ -991,7 +1019,7 @@ with tab_cluster:
 
             st.markdown("##### Automatic Adaptive Search for K Clusters")
             ds1, ds2, ds3 = st.columns(3)
-            db_target_k = int(ds1.number_input("Target K for search", min_value=1, max_value=20, value=k_curr, key="db_tk"))
+            db_target_k = int(ds1.number_input("Target K for search", min_value=1, max_value=20, key="db_tk"))
             db_max_noise = float(ds2.slider("Max noise (%)", min_value=1.0, max_value=50.0, value=10.0, step=1.0, key="db_noise"))
             db_max_mp = int(ds3.number_input("Max MinPts in grid", min_value=5, max_value=50, value=max(20, min_pts_ref + 5), key="db_mpmax"))
 
@@ -1006,8 +1034,14 @@ with tab_cluster:
                     )
                 st.session_state["dbscan_search"] = search_res
                 if search_res.best_eps is not None and search_res.best_min_pts is not None:
-                    st.session_state["db_manual_eps"] = float(search_res.best_eps)
-                    st.session_state["db_manual_mp"] = int(search_res.best_min_pts)
+                    eps_max_bound = max(0.5, round(max_dist * 1.2, 2))
+                    mp_max_bound = max(20, min(60, n_samples - 1))
+                    clamped_eps = min(max(0.01, float(search_res.best_eps)), eps_max_bound)
+                    clamped_mp = min(max(2, int(search_res.best_min_pts)), mp_max_bound)
+                    st.session_state["db_manual_eps"] = clamped_eps
+                    st.session_state["db_manual_mp"] = clamped_mp
+                    st.session_state["db_manual_eps_slider"] = clamped_eps
+                    st.session_state["db_manual_mp_slider"] = clamped_mp
                     res = run_dbscan(X_scaled, eps=search_res.best_eps, min_samples=search_res.best_min_pts)
                     st.session_state["clustering_results"]["DBSCAN"] = res
                     st.session_state["clustering_evaluations"]["DBSCAN"] = evaluation(
