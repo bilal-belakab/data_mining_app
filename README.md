@@ -1,22 +1,46 @@
-# Clustering & Classification Comparison App
+# Data Mining Lab
 
-Dataset-agnostic **Streamlit** application developed for the **FD1 (Data Mining)** module (4th-year Software Engineering, USTHB). It visually and quantitatively compares **5 unsupervised clustering algorithms** (**K-Means**, **K-Medoids**, **AGNES**, **DIANA**, **DBSCAN**) and **2 supervised classifiers** (**KNN**, **CART**).
+A Streamlit web application for exploring tabular datasets, running and comparing clustering and classification algorithms, and exporting results.
 
 ## Features
 
-- **Any Dataset (Upload-Only):** Supports `.csv` (auto-detected or manual separator, header toggle, decimal separator), `.arff` (with byte-string decoding and configurable missing-value tokens), and `.xlsx`.
-- **Generic Preprocessing Only:** Zero hard-coded datasets, columns, or class names. Includes duplicate removal, column missingness threshold, median/mean/mode/row-drop imputation, near-constant column filtering, optional generic outlier handling (`IQR` clipping / `N` std flagging), optional `log1p` with skewness suggestions, manual "treat value as missing" controls, explicit categorical handling (`Ignore` default / `One-hot` / `Ordinal`), and `StandardScaler` / `MinMaxScaler` / `None`.
-- **K Selection:** Elbow + Silhouette sweep with automatic elbow detection ( z-score + line-distance method) and a **Preprocessing Sensitivity** side-by-side helper (`Numeric only` vs. `Numeric + One-hot`).
-- **5 Clustering Algorithms:** K-Means, K-Medoids (PAM / `k-medoids++`), AGNES (Ward / Complete / Average / Single + truncated dendrogram), DIANA, and DBSCAN (k-distance graph + adaptive `(EPS, MinPts)` grid search + manual sliders).
-- **Supervised Tab (KNN & CART):** Stratified train/test split, train-only scaling for KNN, `k = 1..max` sweep, hand-written `knn_predict` neighbor explanation widget, and CART (`gini` / `entropy`, pruning parameters, 5-fold CV `ccp_alpha` tuning, unpruned comparison, tree plot, text rules, and feature importances).
-- **Exports:** Download metrics tables (`.csv`), figures (`.html` / `.png`), and a Markdown summary report (`.md`).
+- **1. Data**: Upload `.csv`, `.txt`, `.data`, `.xlsx`, `.xls`, or `.arff` datasets with configurable parsing options, column role/type inference, missing-value and outlier overview, and preprocessing (imputation, scaling, optional transforms).
+- **2. Clustering**:
+  - **Choose K**: Elbow and Silhouette analysis for selecting the number of clusters.
+  - **Algorithms**: K-Means, K-Medoids, AGNES, DIANA, and DBSCAN.
+  - **Comparison**: Side-by-side metrics, PCA scatter plots, and cluster size comparisons.
+- **3. Classification**:
+  - **KNN**: K-value sweep, evaluation metrics, and prediction explanation.
+  - **CART**: Decision tree training, cost-complexity pruning (CV alpha), tree visualization, and feature importance.
+  - **Comparison**: Side-by-side classification metrics and confusion matrices.
+- **4. Export**: Download generated Markdown run reports, tables, and plots.
 
-## Installation & Running
+## Setup & Run
 
 ```bash
-cd DM_app
-python3 -m venv .venv
-source .venv/bin/activate
+python -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py
+```
+
+## Project Structure
+
+```text
+app.py                  # Main Streamlit application
+requirements.txt        # Python dependencies
+src/
+  data_loader.py        # File loading, parsing, and dataset overview
+  preprocessing.py      # Feature preprocessing pipeline
+  k_selection.py        # Optimal K selection and sensitivity analysis
+  metrics.py            # Clustering evaluation metrics
+  plots.py              # Matplotlib / Plotly visualizations
+  ui_components.py      # Tables, summaries, and Markdown report generation
+  algorithms/
+    kmeans.py
+    kmedoids.py
+    hierarchical.py     # AGNES and DIANA
+    dbscan.py
+    knn.py
+    cart.py
 ```

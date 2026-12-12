@@ -1,7 +1,6 @@
-"""Clustering & Classification Comparison App (Streamlit)."""
+"""Data Mining App (Streamlit)."""
 
 from __future__ import annotations
-
 import hashlib
 import io
 import json
@@ -368,7 +367,7 @@ def _fig_to_png_bytes_mpl(fig: plt.Figure) -> bytes:
 
 _init_session_state()
 
-st.title("Clustering & Classification Comparison")
+st.title("Data Mining Lab")
 st.caption(
     "Dataset-agnostic visual and quantitative comparison of 5 clustering methods "
     "(K-Means, K-Medoids, AGNES, DIANA, DBSCAN) plus KNN and CART classifiers."
