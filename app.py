@@ -243,6 +243,13 @@ def _clear_downstream_results() -> None:
     st.session_state.pop("db_manual_mp_slider", None)
 
 
+def _exclude_features(cols: tuple[str, ...]) -> None:
+    """Callback: remove the given columns from the selected feature list."""
+    st.session_state["selected_features"] = [
+        c for c in st.session_state.get("selected_features", []) if c not in cols
+    ]
+
+
 def _apply_global_k(new_k: int, max_k: int) -> None:
     """Update both global_k and the sidebar global_k_input widget state safely."""
     clamped = max(2, min(int(max_k), int(new_k)))
@@ -251,7 +258,7 @@ def _apply_global_k(new_k: int, max_k: int) -> None:
 
 
 def _choose_best_k(k_res) -> tuple[Optional[int], Optional[str]]:
-    """Pick the best K between automatic Elbow K and Best Silhouette K."""
+    """Pick the best K between Elbow K and Silhouette K."""
     elbow_k = k_res.elbow_k
     sil_k = k_res.silhouette_k
     if sil_k is not None and k_res.best_silhouette_score is not None:
@@ -454,9 +461,8 @@ dataset_key = f"{uploaded_file.name}:{hashlib.sha256(raw_bytes).hexdigest()}:{ef
 if st.session_state["last_dataset_key"] != dataset_key:
     st.session_state["last_dataset_key"] = dataset_key
     inferred_types = infer_column_types(df_raw)
+    # ID-like columns are only *suggested* (never excluded silently): the user decides.
     suggested_ids = set(suggest_id_columns(df_raw))
-    for id_col in suggested_ids:
-        inferred_types[id_col] = "ignore"
     st.session_state["column_types"] = inferred_types
     st.session_state["suggested_ids"] = sorted(suggested_ids)
     st.session_state["label_col"] = "(None — Unsupervised only)"
@@ -479,10 +485,6 @@ with st.sidebar:
         help="Never used to fit clustering algorithms. Used for ARI, V-measure, the Supervised Tab, and duplicate detection.",
     )
     label_col: Optional[str] = None if chosen_label_opt == "(None — Unsupervised only)" else chosen_label_opt
-
-    suggested_ids = st.session_state.get("suggested_ids", [])
-    if suggested_ids:
-        st.caption(f"Suggested ID-like columns (auto-ignored): {', '.join(f'`{c}`' for c in suggested_ids)}")
 
     candidate_features = [c for c in df_raw.columns if c != label_col]
     col_types: dict[str, str] = st.session_state["column_types"]
@@ -512,6 +514,23 @@ with st.sidebar:
     st.session_state["selected_features"] = [
         c for c in st.session_state.get("selected_features", feature_options) if c in feature_options
     ]
+    flagged_ids = [
+        c for c in st.session_state.get("suggested_ids", [])
+        if c in st.session_state["selected_features"]
+    ]
+    if flagged_ids:
+        st.caption(
+            "These columns look like row identifiers: "
+            f"{', '.join(f'`{c}`' for c in flagged_ids)}. "
+            "If they are, exclude them from the features."
+        )
+        st.button(
+            "Exclude them",
+            key="exclude_id_cols",
+            width="stretch",
+            on_click=_exclude_features,
+            args=(tuple(flagged_ids),),
+        )
     selected_features = st.multiselect(
         "Feature columns",
         options=feature_options,
@@ -609,7 +628,7 @@ with st.sidebar:
         "Categorical columns",
         options=["Ignore (numeric features only)", "One-hot encode", "Ordinal-encode"],
         index=0,
-        help="Default ignores categoricals (TP3). One-hot uses drop_first=True (TP2).",
+        help="Default ignores categoricals. One-hot uses drop_first=True.",
     )
     cat_handling_map = {
         "Ignore (numeric features only)": "ignore",
@@ -852,9 +871,9 @@ with tab_clustering:
                 st.rerun()
 
             m1, m2, m3 = st.columns(3)
-            m1.metric("Automatic Elbow K", str(k_res.elbow_k) if k_res.elbow_k else "N/A")
+            m1.metric("Elbow K", str(k_res.elbow_k) if k_res.elbow_k else "N/A")
             m2.metric(
-                "Best Silhouette K",
+                "Silhouette K",
                 str(k_res.silhouette_k) if k_res.silhouette_k else "N/A",
                 delta=f"score = {k_res.best_silhouette_score:.4f}" if k_res.best_silhouette_score is not None else None,
             )
@@ -909,7 +928,7 @@ with tab_clustering:
                     if isinstance(out, str):
                         st.warning(out)
                     else:
-                        st.caption(f"Elbow K = `{out.elbow_k}` | Best Silhouette K = `{out.silhouette_k}`")
+                        st.caption(f"Elbow K = `{out.elbow_k}` | Silhouette K = `{out.silhouette_k}`")
                         st.plotly_chart(
                             elbow_silhouette_figure(out, title=f"{mode_name}: Elbow & Silhouette"),
                             width="stretch",

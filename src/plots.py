@@ -145,7 +145,7 @@ def elbow_silhouette_figure(k_result: KSelectionResult, title: str = "Elbow Meth
             x=k_result.silhouette_k,
             line_dash="dot",
             line_color="#16a34a",
-            annotation_text=f"Best Sil K={k_result.silhouette_k}",
+            annotation_text=f"Silhouette K={k_result.silhouette_k}",
             annotation_position="bottom right",
         )
 
