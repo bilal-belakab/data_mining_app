@@ -162,6 +162,11 @@ def run_diana(
     if k < 1 or k > n_samples:
         raise ValueError(f"Number of clusters K={k} must be between 1 and {n_samples} (sample count).")
 
+    if n_samples > MAX_PAIRWISE_ROWS:
+        raise ValueError(
+            f"DIANA is limited to {MAX_PAIRWISE_ROWS:,} rows (this data has {n_samples:,}) to avoid running out of memory."
+        )
+
     t0 = time.perf_counter()
     D = pairwise_distances(X_scaled)
     splits = _diana_splits(D)

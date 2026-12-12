@@ -663,6 +663,7 @@ with st.sidebar:
         min_value=2,
         max_value=max_global_k,
         step=1,
+        disabled=max_global_k <= 2,
         key="global_k_input",
         help="Shared K used across K-Means, K-Medoids, AGNES, DIANA, and DBSCAN target search.",
     )
@@ -848,6 +849,7 @@ with tab_clustering:
                 max_value=max_k_allowed,
                 value=max(k_min, min(10, max_k_allowed)),
                 step=1,
+                disabled=max_k_allowed <= 2,
             )
         )
         k_n_init = int(kc3.number_input("K-Means n_init", min_value=1, max_value=50, value=10, step=1))

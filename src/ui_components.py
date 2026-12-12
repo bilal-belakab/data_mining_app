@@ -164,7 +164,7 @@ def _df_to_markdown(df: pd.DataFrame) -> str:
 def build_markdown_run_report(
     dataset_name: str,
     summary: PreprocessingSummary,
-    k: int,
+    k: int | str,
     clustering_df: Optional[pd.DataFrame],
     params_df: Optional[pd.DataFrame],
     knn_best_row: Optional[dict[str, Any]] = None,

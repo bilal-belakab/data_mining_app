@@ -224,8 +224,9 @@ def load_excel_bytes(
 ) -> LoadedDataset:
     """Load an Excel (.xlsx / .xls) file from raw bytes."""
     header_arg = 0 if has_header else None
+    na_vals = list(missing_tokens)
     try:
-        df = pd.read_excel(io.BytesIO(raw_bytes), header=header_arg)
+        df = pd.read_excel(io.BytesIO(raw_bytes), header=header_arg, na_values=na_vals, keep_default_na=True)
     except Exception as exc:
         raise ValueError(f"Failed to parse Excel file '{file_name}': {exc}") from exc
 
