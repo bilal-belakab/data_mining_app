@@ -258,7 +258,7 @@ def _apply_global_k(new_k: int, max_k: int) -> None:
 
 
 def _choose_best_k(k_res) -> tuple[Optional[int], Optional[str]]:
-    """Pick the best K between Elbow K and Silhouette K."""
+    """Pick the best K between automatic Elbow K and Best Silhouette K."""
     elbow_k = k_res.elbow_k
     sil_k = k_res.silhouette_k
     if sil_k is not None and k_res.best_silhouette_score is not None:
@@ -871,9 +871,9 @@ with tab_clustering:
                 st.rerun()
 
             m1, m2, m3 = st.columns(3)
-            m1.metric("Elbow K", str(k_res.elbow_k) if k_res.elbow_k else "N/A")
+            m1.metric("Automatic Elbow K", str(k_res.elbow_k) if k_res.elbow_k else "N/A")
             m2.metric(
-                "Silhouette K",
+                "Best Silhouette K",
                 str(k_res.silhouette_k) if k_res.silhouette_k else "N/A",
                 delta=f"score = {k_res.best_silhouette_score:.4f}" if k_res.best_silhouette_score is not None else None,
             )
@@ -928,7 +928,7 @@ with tab_clustering:
                     if isinstance(out, str):
                         st.warning(out)
                     else:
-                        st.caption(f"Elbow K = `{out.elbow_k}` | Silhouette K = `{out.silhouette_k}`")
+                        st.caption(f"Elbow K = `{out.elbow_k}` | Best Silhouette K = `{out.silhouette_k}`")
                         st.plotly_chart(
                             elbow_silhouette_figure(out, title=f"{mode_name}: Elbow & Silhouette"),
                             width="stretch",
@@ -963,7 +963,7 @@ with tab_clustering:
                             elif algo == "AGNES":
                                 res = run_agnes(X_scaled, k=k_curr, linkage_method="ward")
                             elif algo == "DIANA":
-                                res = run_diana(X_scaled, k=k_curr, random_state=int(random_state))
+                                res = run_diana(X_scaled, k=k_curr)
                             elif algo == "DBSCAN":
                                 db_search = cached_dbscan_search(
                                     X_scaled,
@@ -1105,13 +1105,13 @@ with tab_clustering:
 
         # --- 4. DIANA ---
         if "DIANA" in selected_algos:
-            with st.expander("4. DIANA", expanded=True):
+            with st.expander("4. DIANA (Divisive Hierarchical)", expanded=True):
                 dn1, dn2 = st.columns(2)
                 dn_k = int(dn1.number_input("K (DIANA)", min_value=1, max_value=n_samples, key="dn_k"))
-                dn_seed = int(dn2.number_input("random_state (DIANA)", min_value=0, max_value=99999, value=int(random_state), key="dn_seed"))
+                show_cut_dn = dn2.checkbox("Show cut line for K on dendrogram", value=True, key="dn_cut")
                 if st.button("Run DIANA"):
                     try:
-                        res = run_diana(X_scaled, k=dn_k, random_state=dn_seed)
+                        res = run_diana(X_scaled, k=dn_k)
                         st.session_state["clustering_results"]["DIANA"] = res
                         st.session_state["clustering_evaluations"]["DIANA"] = evaluation(
                             X_scaled, res.labels, y_true=y_true, execution_time=res.execution_time, random_state=int(random_state)
@@ -1120,14 +1120,27 @@ with tab_clustering:
                         st.error(str(err))
 
                 if "DIANA" in st.session_state["clustering_results"]:
+                    res_dn = st.session_state["clustering_results"]["DIANA"]
                     _render_single_clustering_block(
                         "DIANA",
-                        st.session_state["clustering_results"]["DIANA"],
+                        res_dn,
                         st.session_state["clustering_evaluations"]["DIANA"],
                         X_scaled,
                         pca_dim,
                         int(random_state),
                     )
+                    Z_dn = res_dn.extra.get("linkage")
+                    if Z_dn is not None and len(Z_dn) > 0:
+                        fig_dn = dendrogram_figure(
+                            Z_dn,
+                            k=int(res_dn.params.get("k", dn_k)),
+                            show_cut_line=show_cut_dn,
+                            title="DIANA Dendrogram (divisive, height = cluster diameter)",
+                            y_label="Split Diameter",
+                        )
+                        st.pyplot(fig_dn)
+                        st.session_state["export_figures_mpl"]["DIANA_Dendrogram"] = _fig_to_png_bytes_mpl(fig_dn)
+                        plt.close(fig_dn)
 
         # --- 5. DBSCAN ---
         if "DBSCAN" in selected_algos:

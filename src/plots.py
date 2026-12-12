@@ -145,7 +145,7 @@ def elbow_silhouette_figure(k_result: KSelectionResult, title: str = "Elbow Meth
             x=k_result.silhouette_k,
             line_dash="dot",
             line_color="#16a34a",
-            annotation_text=f"Silhouette K={k_result.silhouette_k}",
+            annotation_text=f"Best Sil K={k_result.silhouette_k}",
             annotation_position="bottom right",
         )
 
@@ -303,8 +303,13 @@ def dendrogram_figure(
     original_n: int = 0,
     used_n: int = 0,
     show_cut_line: bool = True,
+    title: Optional[str] = None,
+    y_label: str = "Merge Distance",
 ) -> plt.Figure:
-    """Matplotlib dendrogram (TP3 Cell 12) with optional cut line for K clusters."""
+    """Matplotlib dendrogram (TP3 Cell 12) with optional cut line for K clusters.
+
+    Defaults draw the AGNES title/axis; pass title / y_label to reuse it for another method (DIANA).
+    """
     fig, ax = plt.subplots(figsize=(10, 4.8))
     dendrogram(
         Z,
@@ -315,12 +320,13 @@ def dendrogram_figure(
         show_contracted=True,
         ax=ax,
     )
-    title = f"AGNES Dendrogram ({linkage_method.title()} Linkage)"
+    if title is None:
+        title = f"AGNES Dendrogram ({linkage_method.title()} Linkage)"
     if sampled:
         title += f" — sampled {used_n} of {original_n} rows"
     ax.set_title(title, fontsize=12, fontweight="bold")
     ax.set_xlabel("Sample Groups / Cluster Sizes")
-    ax.set_ylabel("Merge Distance")
+    ax.set_ylabel(y_label)
 
     if show_cut_line and k is not None and 1 < k <= Z.shape[0]:
         cut_h = 0.5 * (float(Z[-k, 2]) + float(Z[-(k - 1), 2]))
